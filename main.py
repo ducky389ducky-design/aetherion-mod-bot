@@ -1,1553 +1,2090 @@
+from __future__ import annotations
+
 import asyncio
-import collections
-import difflib
+import copy
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
+from pathlib import Path
 import re
-import sqlite3
 import sys
 import time
-import traceback
-from datetime import datetime, timedelta, timezone
-from typing import Any, Deque, Literal, Optional, Union
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+import uuid
 
 import discord
 from discord import app_commands
-from dotenv import load_dotenv
+from discord.ext import commands
 
-# Ensure print() logs flush immediately in Bothost Docker console
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(line_buffering=True)
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(line_buffering=True)
+try:
+    import emoji as _emoji_pkg
+except ImportError:  # pragma: no cover - fallback when emoji package is absent
+    _emoji_pkg = None
 
-load_dotenv()
 
-# =====================================================================
-# DEFAULT AUTO-MOD CONFIGURATION
-# =====================================================================
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
-DEFAULT_MOD_CONFIG = {
-    "anti_spam_enabled": True,
-    "anti_invite_enabled": True,
-    "anti_scam_enabled": True,
-    "max_warnings": 3,                   # 3 warnings -> auto mute
-    "spam_mute_minutes": 60,             # 1 hour mute on 3/3 warnings
-    "escalate_repeat_mutes": True,       # 1h -> 6h -> 24h if muted multiple times in 24h
-    "warning_decay_hours": 24,           # Active warnings expire after 24h of good behavior
-    "invite_action": "mute_1week",       # 'mute_1week' (7 days) or 'kick'
-    "scam_mute_days": 7,                 # 7 days mute for scam links / multi-channel raid
-    "mod_log_channel_id": None,          # Set with /setmodlog
+
+def _resolve_data_dir(env_map: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env_map is None else env_map
+    raw_dir = (source.get("DATA_DIR") or "").strip()
+    if raw_dir:
+        path = Path(raw_dir)
+        return path if path.is_absolute() else (PROJECT_ROOT / path)
+    return PROJECT_ROOT / "data"
+
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "deleteViolatingMessages": True,
+    "exemptModerators": False,
+    "bannedWords": [
+        "badword",
+        "profanity",
+        "slurplaceholder",
+        "scamlink",
+        "shit",
+        "fuck",
+        "bitch",
+        "asshole",
+        "bastard",
+        "dick",
+    ],
+    "links": {
+        "enabled": True,
+        "blockDiscordInvites": True,
+        "allowlistOnly": True,
+        "allowedDomains": [
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "ytimg.com",
+            "tiktok.com",
+            "tiktokv.com",
+            "discord.com",
+            "discordapp.com",
+            "discordapp.net",
+            "tenor.com",
+            "giphy.com",
+            "imgur.com",
+            "google.com",
+            "wikipedia.org",
+            "github.com",
+            "reddit.com",
+            "redd.it",
+            "twitch.tv",
+            "spotify.com",
+            "steampowered.com",
+            "steamcommunity.com",
+        ],
+        "blockedDomains": [
+            "free-nitro-scam.example",
+            "grabify.link",
+        ],
+    },
+    "caps": {
+        "enabled": True,
+        "minLength": 12,
+        "maxRatio": 0.75,
+    },
+    "spam": {
+        "enabled": True,
+        "maxRepeatedChars": 8,
+        "maxRepeatedWords": 5,
+    },
+    "mentions": {
+        "enabled": True,
+        "maxMentions": 5,
+    },
+    "rateLimit": {
+        "enabled": True,
+        "maxMessages": 5,
+        "windowMs": 6000,
+    },
+    "escalation": {
+        "enabled": True,
+        "timeoutThreshold": 3,
+        "timeoutDurationMinutes": 10,
+    },
+    "tickets": {
+        "enabled": True,
+        "channelPrefix": "ticket-",
+        "purchasePrefix": "purchase-",
+        "supportPrefix": "support-",
+        "renameSupportChannel": False,
+        "initialDelaySeconds": 1.0,
+        "buyPingUsers": [
+            "furnaced_to_death",
+            "zks8",
+        ],
+        "supportPingUsers": [],
+        "supportPingRoles": [],
+    },
 }
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# ---------------------------------------------------------------------------
+# Environment & Configuration Helpers
+# ---------------------------------------------------------------------------
 
 
-def _resolve_db_path() -> str:
-    candidates = []
-    if os.getenv("DATA_DIR"):
-        candidates.append(os.getenv("DATA_DIR", ""))
-    if os.path.isdir("/app"):
-        candidates.append("/app/data")
-    candidates.append(BASE_DIR)
+def _load_env_file() -> None:
+    """Load environment variables from .env using python-dotenv or a stdlib fallback."""
+    try:
+        from dotenv import load_dotenv
 
-    for folder in candidates:
-        if not folder:
+        load_dotenv()
+        return
+    except ImportError:
+        pass
+
+    env_path = PROJECT_ROOT / ".env"
+    if not env_path.is_file():
+        return
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
             continue
-        try:
-            os.makedirs(folder, exist_ok=True)
-            test_file = os.path.join(folder, ".write_test")
-            with open(test_file, "w", encoding="utf-8") as f:
-                f.write("ok")
-            os.remove(test_file)
-            return os.path.join(folder, "mod_bot.db")
-        except Exception as exc:
-            print(f"[WARN] Data folder {folder} not writable ({exc}), trying fallback...")
-    return os.path.join(BASE_DIR, "mod_bot.db")
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
-DB_PATH = _resolve_db_path()
-
-
-# =====================================================================
-# SQLITE PERSISTENCE LAYER
-# =====================================================================
-
-
-class ModDatabase:
-    """Fast persistent SQLite storage for warnings, mutes, whitelist, and settings."""
-
-    def __init__(self, db_path: str = DB_PATH) -> None:
-        self.db_path = db_path
-        self._conn = sqlite3.connect(
-            self.db_path,
-            timeout=10.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=TRUNCATE;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._init_db()
-        self._seed_defaults()
-
-    def _init_db(self) -> None:
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS settings (
-                guild_id INTEGER NOT NULL,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                PRIMARY KEY (guild_id, key)
-            );
-
-            CREATE TABLE IF NOT EXISTS warnings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                username TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                moderator_id INTEGER,
-                created_at REAL NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_warnings_guild_user
-                ON warnings(guild_id, user_id, active, created_at);
-
-            CREATE TABLE IF NOT EXISTS mod_actions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                username TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                duration_minutes INTEGER NOT NULL DEFAULT 0,
-                reason TEXT NOT NULL,
-                sample_text TEXT,
-                created_at REAL NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_actions_guild_user
-                ON mod_actions(guild_id, user_id, created_at);
-
-            CREATE TABLE IF NOT EXISTS whitelist (
-                guild_id INTEGER NOT NULL,
-                target_type TEXT NOT NULL CHECK(target_type IN ('channel', 'role')),
-                target_id INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, target_type, target_id)
-            );
-            """
-        )
-
-    def _seed_defaults(self) -> None:
-        # Global defaults stored under guild_id = 0 as fallback
-        self._conn.execute("BEGIN")
-        try:
-            for k, v in DEFAULT_MOD_CONFIG.items():
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO settings (guild_id, key, value) VALUES (0, ?, ?)",
-                    (k, json.dumps(v)),
-                )
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
-
-    def get_setting(self, guild_id: int, key: str, default: Any = None) -> Any:
-        row = self._conn.execute(
-            "SELECT value FROM settings WHERE guild_id = ? AND key = ?",
-            (guild_id, key),
-        ).fetchone()
-        if row is None:
-            row = self._conn.execute(
-                "SELECT value FROM settings WHERE guild_id = 0 AND key = ?",
-                (key,),
-            ).fetchone()
-        if row is None:
-            return DEFAULT_MOD_CONFIG.get(key, default)
-        try:
-            return json.loads(row["value"])
-        except Exception:
-            return row["value"]
-
-    def set_setting(self, guild_id: int, key: str, value: Any) -> None:
-        self._conn.execute(
-            "INSERT INTO settings (guild_id, key, value) VALUES (?, ?, ?) "
-            "ON CONFLICT(guild_id, key) DO UPDATE SET value = excluded.value",
-            (guild_id, key, json.dumps(value)),
-        )
-
-    def get_guild_settings(self, guild_id: int) -> dict[str, Any]:
-        merged = dict(DEFAULT_MOD_CONFIG)
-        for gid in (0, guild_id):
-            rows = self._conn.execute(
-                "SELECT key, value FROM settings WHERE guild_id = ?", (gid,)
-            ).fetchall()
-            for r in rows:
-                try:
-                    merged[r["key"]] = json.loads(r["value"])
-                except Exception:
-                    merged[r["key"]] = r["value"]
-        return merged
-
-    # ----------------- Whitelist -----------------
-
-    def add_whitelist(self, guild_id: int, target_type: Literal["channel", "role"], target_id: int) -> None:
-        self._conn.execute(
-            "INSERT OR IGNORE INTO whitelist (guild_id, target_type, target_id) VALUES (?, ?, ?)",
-            (guild_id, target_type, target_id),
-        )
-
-    def remove_whitelist(self, guild_id: int, target_type: Literal["channel", "role"], target_id: int) -> bool:
-        cur = self._conn.execute(
-            "DELETE FROM whitelist WHERE guild_id = ? AND target_type = ? AND target_id = ?",
-            (guild_id, target_type, target_id),
-        )
-        return cur.rowcount > 0
-
-    def get_whitelist(self, guild_id: int) -> dict[str, set[int]]:
-        rows = self._conn.execute(
-            "SELECT target_type, target_id FROM whitelist WHERE guild_id = ?",
-            (guild_id,),
-        ).fetchall()
-        out: dict[str, set[int]] = {"channel": set(), "role": set()}
-        for r in rows:
-            out[r["target_type"]].add(int(r["target_id"]))
-        return out
-
-    # ----------------- Warnings & Punishments -----------------
-
-    def add_warning(
-        self,
-        guild_id: int,
-        user_id: int,
-        username: str,
-        reason: str,
-        moderator_id: Optional[int] = None,
-    ) -> int:
-        """Adds a warning and returns the user's current active warning count."""
-        now = time.time()
-        decay_hours = float(self.get_setting(guild_id, "warning_decay_hours", 24))
-        cutoff = now - (decay_hours * 3600.0) if decay_hours > 0 else 0.0
-
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            if cutoff > 0:
-                self._conn.execute(
-                    "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND created_at < ?",
-                    (guild_id, user_id, cutoff),
-                )
-            self._conn.execute(
-                """
-                INSERT INTO warnings (guild_id, user_id, username, reason, moderator_id, created_at, active)
-                VALUES (?, ?, ?, ?, ?, ?, 1)
-                """,
-                (guild_id, user_id, username, reason, moderator_id, now),
-            )
-            cnt = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
-                (guild_id, user_id),
-            ).fetchone()["c"]
-            self._conn.execute("COMMIT")
-            return int(cnt)
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
-
-    def get_active_warnings(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
-        now = time.time()
-        decay_hours = float(self.get_setting(guild_id, "warning_decay_hours", 24))
-        cutoff = now - (decay_hours * 3600.0) if decay_hours > 0 else 0.0
-        if cutoff > 0:
-            self._conn.execute(
-                "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND created_at < ?",
-                (guild_id, user_id, cutoff),
-            )
-        rows = self._conn.execute(
-            """
-            SELECT id, reason, moderator_id, created_at
-            FROM warnings
-            WHERE guild_id = ? AND user_id = ? AND active = 1
-            ORDER BY created_at DESC
-            """,
-            (guild_id, user_id),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    def clear_active_warnings(self, guild_id: int, user_id: int) -> int:
-        cur = self._conn.execute(
-            "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1",
-            (guild_id, user_id),
-        )
-        return cur.rowcount
-
-    def record_action(
-        self,
-        guild_id: int,
-        user_id: int,
-        username: str,
-        action_type: str,
-        duration_minutes: int,
-        reason: str,
-        sample_text: str = "",
-    ) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO mod_actions (guild_id, user_id, username, action_type, duration_minutes, reason, sample_text, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (guild_id, user_id, username, action_type, duration_minutes, reason, sample_text[:500], time.time()),
-        )
-
-    def count_recent_spam_mutes(self, guild_id: int, user_id: int, hours: float = 24.0) -> int:
-        cutoff = time.time() - (hours * 3600.0)
-        row = self._conn.execute(
-            """
-            SELECT COUNT(*) AS c
-            FROM mod_actions
-            WHERE guild_id = ? AND user_id = ? AND action_type = 'spam_mute' AND created_at >= ?
-            """,
-            (guild_id, user_id, cutoff),
-        ).fetchone()
-        return int(row["c"]) if row else 0
-
-    def get_user_actions(self, guild_id: int, user_id: int, limit: int = 10) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT action_type, duration_minutes, reason, created_at
-            FROM mod_actions
-            WHERE guild_id = ? AND user_id = ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (guild_id, user_id, limit),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    def get_recent_guild_actions(self, guild_id: int, limit: int = 8) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT user_id, username, action_type, duration_minutes, reason, created_at
-            FROM mod_actions
-            WHERE guild_id = ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (guild_id, limit),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-db = ModDatabase()
-
-
-# =====================================================================
-# SMART INVITE, SCAM, AND TOKEN-FARM SPAM DETECTORS
-# =====================================================================
-
-# 1) Discord invite patterns (official + sneaky spaced + redirect services)
-EXPLICIT_INVITE_RE = re.compile(
-    r"(?:https?://)?(?:www\.|ptb\.|canary\.)?"
-    r"(?:discord\s*\.\s*gg|discord(?:app)?\s*\.\s*com\s*/\s*invite)"
-    r"\s*/\s*([a-zA-Z0-9-]{2,32})",
-    re.IGNORECASE,
-)
-THIRD_PARTY_INVITE_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?(?:dsc\.gg|discord\.me|discord\.io)/([a-zA-Z0-9_-]{2,32})",
-    re.IGNORECASE,
-)
-SHORT_GG_RE = re.compile(r"(?:^|\s)\.gg/([a-zA-Z0-9-]{3,32})\b", re.IGNORECASE)
-
-# 2) Known Nitro/Steam phishing & compromised-account bait
-SCAM_PHISHING_RE = re.compile(
-    r"(?:"
-    r"dlscord|discrod|dicsord|discord-nitro|nitro-drop|steamcommunlty|steampowerd|stearncommunity"
-    r"|(?:free\s+nitro|claim\s+your\s+nitro|airdrop\s+nitro).{0,60}https?://"
-    r"|@everyone.{0,80}(?:free\s+nitro|crypto\s+giveaway|steam\s+gift)"
-    r")",
-    re.IGNORECASE | re.DOTALL,
-)
-
-# 3) Cleanups before gibberish analysis so emojis/mentions/URLs never false-positive
-CLEAN_DISCORD_TOKENS_RE = re.compile(
-    r"<a?:[a-zA-Z0-9_]+:\d+>|<@!?\d+>|<#\d+>|<@&\d+>|https?://\S+"
-)
-CHAR_FLOOD_RE = re.compile(r"(.)\1{6,}", re.IGNORECASE)        # 7+ identical chars in a row: 'aaaaaaa'
-CHUNK_REPEAT_RE = re.compile(r"(.{2,3})\1{3,}", re.IGNORECASE)  # 4+ repeats of 2-3 chars: 'asdasdasd'
-CONSONANT_MASH_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{7,}", re.IGNORECASE)
-
-QWERTY_ROWS = (
-    "qwertyuiop",
-    "poiuytrewq",
-    "asdfghjkl",
-    "lkjhgfdsa",
-    "zxcvbnm",
-    "mnbvcxz",
-)
-
-
-def extract_invite_candidates(content: str) -> tuple[list[str], bool, list[str]]:
-    """
-    Returns (explicit_discord_codes, has_third_party_invite, tentative_short_gg_codes).
-    """
-    explicit_codes = [m.group(1) for m in EXPLICIT_INVITE_RE.finditer(content)]
-    has_third_party = bool(THIRD_PARTY_INVITE_RE.search(content))
-    short_codes = [m.group(1) for m in SHORT_GG_RE.finditer(content)]
-    return explicit_codes, has_third_party, short_codes
-
-
-def _has_qwerty_mash(word: str) -> bool:
-    low = word.lower()
-    if len(low) < 6 or low in ("qwerty",):
-        return False
-    for row in QWERTY_ROWS:
-        for i in range(len(row) - 4):
-            sub = row[i : i + 5]
-            if sub in low:
-                return True
-    return False
-
-
-def normalize_for_repeat(text: str) -> str:
-    cleaned = text.lower().strip()
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned
-
-
-def check_single_message_spam(content: str, mention_count: int) -> Optional[str]:
-    """
-    Inspects a single message for flood, spaced-letter spam ('a a a a a a'), or keyboard mash.
-    Returns human-readable reason if spam, otherwise None.
-    """
-    if mention_count >= 5:
-        return "Mass mention spam (5+ mentions in one message)"
-
-    if content.count("\n") >= 14:
-        return "Wall-of-newlines flood"
-
-    stripped_clean = CLEAN_DISCORD_TOKENS_RE.sub(" ", content).strip()
-    if not stripped_clean:
+def _parse_bool_env(value: str | None) -> bool | None:
+    if value is None:
         return None
-
-    # 1) Character flood ('aaaaaaaa', 'wwwwwwwww')
-    if CHAR_FLOOD_RE.search(stripped_clean):
-        return "Character flood spam (repeating the same character)"
-
-    # 2) Spaced single-letter spam ('a a a a a a', 'e r t y u i')
-    words = stripped_clean.split()
-    if len(words) >= 4:
-        one_char_words = sum(1 for w in words if len(w) == 1)
-        if one_char_words >= 4 and (one_char_words / len(words)) >= 0.75:
-            return "Spaced single-letter spam (e.g. 'a a a a')"
-        if len(set(w.lower() for w in words)) == 1:
-            return "Repeated word flood in single message"
-
-    # 3) Repeating 2-3 letter chunks ('asdasdasd', 'qweqweqwe', 'jkjkjkjk')
-    no_spaces = re.sub(r"\s+", "", stripped_clean)
-    if len(no_spaces) >= 8 and CHUNK_REPEAT_RE.search(no_spaces):
-        return "Repeated letter-pattern mash"
-
-    # 4) Ultra-low character variety on longer text ('ababababab', 'hahahahahahaha')
-    alpha_only = re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9]", "", stripped_clean).lower()
-    if len(alpha_only) >= 10 and len(set(alpha_only)) <= 2:
-        return "Repetitive 1–2 character spam"
-
-    # 5) Keyboard mash / random consonant smash ('asdfghjkl', 'dfghjklzxc')
-    for raw_w in words:
-        w = re.sub(r"[^a-zA-Z]", "", raw_w)
-        if len(w) < 6:
-            continue
-        if _has_qwerty_mash(w):
-            return "Keyboard mash / random letters"
-        if CONSONANT_MASH_RE.search(w):
-            return "Random consonant smash / gibberish"
-        if len(w) >= 11:
-            vowels = sum(1 for ch in w.lower() if ch in "aeiouy")
-            if (vowels / len(w)) < 0.12:
-                return "Random letter gibberish"
-
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
     return None
 
 
-class UserActivityTracker:
-    """In-memory tracker for slowmode copy-paste farming, short-message farming, bursts, and raids."""
+def _read_json_if_exists(file_path: Path | str | None) -> dict[str, Any] | None:
+    if not file_path:
+        return None
+    path = Path(file_path)
+    if not path.is_file():
+        return None
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return None
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else None
 
-    def __init__(self) -> None:
-        # (guild_id, user_id) -> deque of (timestamp, channel_id, norm_text, message_id)
-        self._history: dict[tuple[int, int], Deque[tuple[float, int, str, int]]] = collections.defaultdict(
-            lambda: collections.deque(maxlen=12)
-        )
-        # Prevent double-warning on sub-second burst race conditions
-        self._last_punished_at: dict[tuple[int, int], float] = {}
 
-    def record_and_analyze(
-        self,
-        guild_id: int,
-        user_id: int,
-        channel_id: int,
-        message_id: int,
-        content: str,
-    ) -> tuple[Optional[Literal["raid", "spam"]], Optional[str]]:
-        now = time.time()
-        key = (guild_id, user_id)
-        norm = normalize_for_repeat(content)
+def load_config(
+    config_path: Path | str | None = DEFAULT_CONFIG_PATH,
+    overrides_path: Path | str | bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Load moderation configuration from built-in defaults, config.json, overrides, and env."""
+    env_map = os.environ if env is None else env
+    data_dir = _resolve_data_dir(env_map)
+    if overrides_path is False:
+        resolved_overrides: Path | None = None
+    elif overrides_path is not None:
+        resolved_overrides = Path(overrides_path)
+    else:
+        resolved_overrides = data_dir / "moderation_overrides.json"
 
-        buf = self._history[key]
-        buf.append((now, channel_id, norm, message_id))
+    base = copy.deepcopy(DEFAULT_CONFIG)
 
-        # 1) Multi-channel scam/raid detection: same non-empty message across 3+ channels in 14s
-        if len(norm) >= 6:
-            same_recent_channels = {
-                cid for (ts, cid, txt, _) in buf if (now - ts) <= 14.0 and txt == norm
+    file_cfg = _read_json_if_exists(config_path)
+    if file_cfg:
+        for key, value in file_cfg.items():
+            if isinstance(value, dict) and isinstance(base.get(key), dict):
+                base[key].update(value)
+            else:
+                base[key] = value
+
+    overrides = _read_json_if_exists(resolved_overrides)
+    if overrides:
+        for key, value in overrides.items():
+            if isinstance(value, dict) and isinstance(base.get(key), dict):
+                base[key].update(value)
+            else:
+                base[key] = value
+
+    exempt_env = _parse_bool_env(env_map.get("EXEMPT_MODERATORS"))
+    if exempt_env is not None:
+        base["exemptModerators"] = exempt_env
+
+    delete_env = _parse_bool_env(env_map.get("DELETE_VIOLATING_MESSAGES"))
+    if delete_env is not None:
+        base["deleteViolatingMessages"] = delete_env
+
+    warnings_env = env_map.get("WARNINGS_FILE_PATH")
+    if warnings_env and warnings_env.strip():
+        resolved_warnings = Path(warnings_env.strip())
+        if not resolved_warnings.is_absolute():
+            resolved_warnings = PROJECT_ROOT / resolved_warnings
+        base["warningsFilePath"] = str(resolved_warnings)
+    else:
+        base["warningsFilePath"] = str(data_dir / "warnings.json")
+
+    base["overridesPath"] = str(resolved_overrides) if resolved_overrides is not None else None
+    return base
+
+
+def _normalize_domain(value: str | None) -> str:
+    """Normalize a user-supplied domain or URL into a bare lowercase hostname."""
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip().lower()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urlsplit(candidate)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def save_moderation_overrides(
+    *,
+    banned_words: list[str] | None = None,
+    allowed_domains: list[str] | None = None,
+    tickets_updates: dict[str, Any] | None = None,
+    overrides_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist runtime moderation overrides to moderation_overrides.json."""
+    target = (
+        Path(overrides_path)
+        if overrides_path
+        else (_resolve_data_dir() / "moderation_overrides.json")
+    )
+    existing = _read_json_if_exists(target) or {}
+
+    if banned_words is not None:
+        existing["bannedWords"] = sorted(
+            {
+                w.strip().lower()
+                for w in banned_words
+                if isinstance(w, str) and w.strip()
             }
-            if len(same_recent_channels) >= 3:
-                return "raid", "Cross-channel spam raid (same message posted in 3+ channels)"
-
-        # Cooldown of 2.0s between consecutive spam strikes so rapid lag bursts don't stack 3 strikes instantly
-        if (now - self._last_punished_at.get(key, 0.0)) < 2.0:
-            return None, None
-
-        # 2) Fast message flood (in channels without slowmode): 6+ messages in 6 seconds
-        last_6s = [item for item in buf if (now - item[0]) <= 6.0]
-        if len(last_6s) >= 6:
-            self._last_punished_at[key] = now
-            return "spam", "Fast message flood (6+ messages in 6 seconds)"
-
-        # Look at messages in the same channel over the last 90 seconds (catches 5s–15s slowmode farmers!)
-        recent_90s = [txt for (ts, cid, txt, _) in buf if cid == channel_id and (now - ts) <= 90.0 and txt]
-
-        # 3) Exact or near-identical copy-paste farming (3x in a row, or 4 of last 5)
-        if len(recent_90s) >= 3 and norm:
-            last3 = recent_90s[-3:]
-            if last3[0] == last3[1] == last3[2]:
-                self._last_punished_at[key] = now
-                return "spam", "Sending the exact same message repeatedly (slowmode farming)"
-
-            if len(norm) >= 4:
-                sim_ab = difflib.SequenceMatcher(None, last3[0], last3[2]).ratio()
-                sim_bc = difflib.SequenceMatcher(None, last3[1], last3[2]).ratio()
-                if sim_ab >= 0.88 and sim_bc >= 0.88:
-                    self._last_punished_at[key] = now
-                    return "spam", "Repeating nearly identical messages to farm drops"
-
-        if len(recent_90s) >= 5 and norm:
-            last5 = recent_90s[-5:]
-            matches = sum(
-                1
-                for prev in last5
-                if prev == norm or (len(norm) >= 4 and difflib.SequenceMatcher(None, prev, norm).ratio() >= 0.88)
-            )
-            if matches >= 4:
-                self._last_punished_at[key] = now
-                return "spam", "Repeated copy-paste messages (4+ times in 90s)"
-
-        # 4) Ultra-short 1–2 char slowmode farming ('a', 'b', 'c', 'd', 'e' every 5 seconds)
-        recent_50s = [txt for (ts, cid, txt, _) in buf if cid == channel_id and (now - ts) <= 50.0 and txt]
-        if len(recent_50s) >= 5:
-            last5_short = recent_50s[-5:]
-            if all(len(t) <= 2 for t in last5_short):
-                self._last_punished_at[key] = now
-                return "spam", "Spamming 1–2 letter messages in a row to farm tokens"
-
-        return None, None
-
-    def get_recent_messages(self, guild_id: int, user_id: int, seconds: float = 20.0) -> list[tuple[int, int]]:
-        now = time.time()
-        return [
-            (cid, mid)
-            for (ts, cid, _, mid) in self._history.get((guild_id, user_id), ())
-            if (now - ts) <= seconds
-        ]
-
-    def clear_user(self, guild_id: int, user_id: int) -> None:
-        self._history.pop((guild_id, user_id), None)
-        self._last_punished_at.pop((guild_id, user_id), None)
-
-
-tracker = UserActivityTracker()
-
-
-# =====================================================================
-# PERSISTENT UI BUTTON FOR 1-CLICK UNMUTE IN #MOD-LOGS
-# =====================================================================
-
-
-def format_duration(minutes: int) -> str:
-    if minutes >= 1440 and minutes % 1440 == 0:
-        days = minutes // 1440
-        return f"{days} day{'s' if days != 1 else ''}"
-    if minutes >= 60 and minutes % 60 == 0:
-        hrs = minutes // 60
-        return f"{hrs} hour{'s' if hrs != 1 else ''}"
-    return f"{minutes} minute{'s' if minutes != 1 else ''}"
-
-
-class UnmuteUserButton(
-    discord.ui.DynamicItem[discord.ui.Button],
-    template=r"mod_unmute:(?P<user_id>[0-9]+)",
-):
-    """Persistent button on #mod-logs cards allowing staff to unmute a user in 1 click."""
-
-    def __init__(self, user_id: int) -> None:
-        super().__init__(
-            discord.ui.Button(
-                label="🔓 Unmute User",
-                style=discord.ButtonStyle.success,
-                custom_id=f"mod_unmute:{user_id}",
-            )
         )
-        self.user_id = user_id
 
-    @classmethod
-    async def from_custom_id(
-        cls,
-        interaction: discord.Interaction,
-        item: discord.ui.Button,
-        match: re.Match[str],
-        /,
-    ) -> "UnmuteUserButton":
-        return cls(int(match["user_id"]))
+    if allowed_domains is not None:
+        links_override = existing.get("links")
+        if not isinstance(links_override, dict):
+            links_override = {}
+        links_override["allowedDomains"] = sorted(
+            {
+                dom
+                for dom in (_normalize_domain(d) for d in allowed_domains)
+                if dom
+            }
+        )
+        existing["links"] = links_override
 
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
-            await interaction.followup.send("⚠️ Must be used inside a server.", ephemeral=True)
-            return
+    if tickets_updates is not None:
+        tickets_override = existing.get("tickets")
+        if not isinstance(tickets_override, dict):
+            tickets_override = {}
+        tickets_override.update(tickets_updates)
+        existing["tickets"] = tickets_override
 
-        perms = interaction.user.guild_permissions
-        if not (perms.administrator or perms.moderate_members):
-            await interaction.followup.send("🚫 You need **Timeout Members** or **Admin** permission to unmute.", ephemeral=True)
-            return
-
-        member = interaction.guild.get_member(self.user_id)
-        if member is None:
-            try:
-                member = await interaction.guild.fetch_member(self.user_id)
-            except discord.HTTPException:
-                await interaction.followup.send("⚠️ User is no longer in this server.", ephemeral=True)
-                return
-
-        try:
-            await member.timeout(None, reason=f"Unmuted via Mod Log button by {interaction.user}")
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "⚠️ Missing permission! Make sure the Mod Bot's role is dragged **above** regular member roles in Server Settings → Roles.",
-                ephemeral=True,
-            )
-            return
-        except discord.HTTPException as exc:
-            await interaction.followup.send(f"⚠️ Failed to unmute: `{exc}`", ephemeral=True)
-            return
-
-        tracker.clear_user(interaction.guild.id, member.id)
-        await interaction.followup.send(f"✅ Unmuted {member.mention}!", ephemeral=True)
-
-        # Update button appearance on the log message
-        if interaction.message is not None:
-            disabled_view = discord.ui.View(timeout=None)
-            disabled_view.add_item(
-                discord.ui.Button(
-                    label=f"Unmuted by {interaction.user.display_name}",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=True,
-                )
-            )
-            try:
-                await interaction.message.edit(view=disabled_view)
-            except discord.HTTPException:
-                pass
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return existing
 
 
-# =====================================================================
-# MOD BOT CLIENT
-# =====================================================================
+def save_banned_words_override(
+    banned_words: list[str],
+    overrides_path: Path | str | None = None,
+) -> list[str]:
+    """Persist runtime banned-word updates to moderation_overrides.json."""
+    updated = save_moderation_overrides(
+        banned_words=banned_words,
+        overrides_path=overrides_path,
+    )
+    return list(updated.get("bannedWords", []))
 
 
-class AetherionModBot(discord.Client):
+# ---------------------------------------------------------------------------
+# Emoji Sanitizer (Ignores Standard Unicode & Custom Discord Server Emojis)
+# ---------------------------------------------------------------------------
+
+# Custom Discord server emojis: static <:name:id> and animated <a:name:id>.
+# Leaves <@id>, <@!id>, <@&id>, <#id>, </cmd:id>, <t:ts:style>, and <https://...> intact.
+CUSTOM_DISCORD_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]{1,64}:\d{1,25}>")
+
+# Subdivision tag flag sequences (e.g., England/Scotland/Wales).
+TAG_FLAG_RE = re.compile(r"\U0001F3F4[\U000E0020-\U000E007E]+\U000E007F")
+
+# Keycap emoji sequences (0-9, #, * followed by optional FE0F and combining enclosing keycap).
+KEYCAP_EMOJI_RE = re.compile(r"[0-9#*]\uFE0F?\u20E3")
+
+# Qualified symbol emojis (copyright/trademark/info/arrows/double-exclamation with FE0F).
+QUALIFIED_SYMBOL_EMOJI_RE = re.compile(
+    r"[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u21AA\u24C2]\uFE0F"
+)
+
+# Supplemental Unicode emoji ranges (covers pictographs, flags, dingbats, misc symbols).
+UNICODE_EMOJI_FALLBACK_RE = re.compile(
+    r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF"
+    r"\u2600-\u27BF\u231A-\u231B\u23E9-\u23F3\u23F8-\u23FA"
+    r"\u25AA-\u25AB\u25B6\u25C0\u25FB-\u25FE\u2934-\u2935"
+    r"\u2B05-\u2B07\u2B1B-\u2B1C\u2B50\u2B55\u3030\u303D\u3297\u3299"
+    r"\U0001F004\U0001F0CF\U0001F170-\U0001F171\U0001F17E-\U0001F17F"
+    r"\U0001F18E\U0001F191-\U0001F19A\U0001F201-\U0001F202"
+    r"\U0001F21A\U0001F22F\U0001F232-\U0001F23A\U0001F250-\U0001F251]+"
+    r"[\uFE0E\uFE0F\U0001F3FB-\U0001F3FF\u200D]*"
+)
+
+STRAY_JOINER_OR_MODIFIER_RE = re.compile(r"[\uFE0E\uFE0F\u200D\U0001F3FB-\U0001F3FF]+")
+HORIZONTAL_SPACE_RE = re.compile(r"[ \t]+")
+NEWLINE_SPACE_RE = re.compile(r"[ \t]*\n[ \t]*")
+
+
+def strip_emojis(text: str | None) -> str:
+    """Strip standard Unicode emojis and custom Discord server emojis from text.
+
+    Replaces matched emojis with a single space so adjacent innocent tokens
+    (e.g., "he😂ll") do not merge into an accidental banned-word match.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+
+    cleaned = CUSTOM_DISCORD_EMOJI_RE.sub(" ", text)
+    if _emoji_pkg is not None:
+        cleaned = _emoji_pkg.replace_emoji(cleaned, replace=" ")
+
+    cleaned = TAG_FLAG_RE.sub(" ", cleaned)
+    cleaned = KEYCAP_EMOJI_RE.sub(" ", cleaned)
+    cleaned = QUALIFIED_SYMBOL_EMOJI_RE.sub(" ", cleaned)
+    cleaned = UNICODE_EMOJI_FALLBACK_RE.sub(" ", cleaned)
+    cleaned = STRAY_JOINER_OR_MODIFIER_RE.sub(" ", cleaned)
+    cleaned = HORIZONTAL_SPACE_RE.sub(" ", cleaned)
+    cleaned = NEWLINE_SPACE_RE.sub("\n", cleaned)
+    return cleaned.strip()
+
+
+def contains_only_emojis_or_whitespace(text: str | None) -> bool:
+    """Return True when text contains only Unicode emojis, custom emojis, or whitespace."""
+    return len(strip_emojis(text)) == 0
+
+
+# ---------------------------------------------------------------------------
+# Rate Limiter & Automated Moderation Filter
+# ---------------------------------------------------------------------------
+
+
+class RateLimiter:
+    """Sliding-window per-guild, per-user rate limiter for chat flood detection."""
+
     def __init__(self) -> None:
-        intents = discord.Intents.default()
-        intents.guilds = True
-        intents.messages = True
-        intents.message_content = True  # Only 1 privileged switch required!
-        super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
-        # Cache invite_code -> (is_external_bool, checked_at)
-        self._invite_cache: dict[tuple[int, str], tuple[bool, float]] = {}
+        self._buckets: dict[tuple[str, str], list[int]] = {}
 
-    async def setup_hook(self) -> None:
-        self.add_dynamic_items(UnmuteUserButton)
-        await self.tree.sync()
-        print("[SYNC] Synced global moderation slash commands.")
+    def record_and_check(
+        self,
+        guild_id: str,
+        user_id: str,
+        now_ms: int,
+        *,
+        max_messages: int,
+        window_ms: int,
+    ) -> tuple[bool, int]:
+        """Record a message timestamp and return (exceeded, count)."""
+        key = (guild_id, user_id)
+        cutoff = now_ms - window_ms
+        active = [ts for ts in self._buckets.get(key, []) if ts > cutoff]
+        active.append(now_ms)
 
-    async def on_ready(self) -> None:
-        print("=" * 60)
-        print(f"🛡️ Aetherion Mod Bot is ONLINE as {self.user} (ID: {self.user.id})")
-        print(f"   • Guilds Protected : {[g.name for g in self.guilds]}")
-        print(f"   • Anti-Spam        : 3 Warnings -> 1 Hour Mute (+ Escalation)")
-        print(f"   • Anti-Invite      : External Discord Invites -> Delete + 7-Day Mute")
-        print(f"   • Anti-Scam/Raid   : Phishing & Cross-Channel Spam -> 7-Day Mute")
-        print(f"   • SQLite DB Path   : {DB_PATH}")
-        print("=" * 60)
-        await self.change_presence(
-            activity=discord.Activity(
-                type=discord.ActivityType.watching,
-                name="chat for spam & server invites 🛡️",
+        if len(active) > max_messages:
+            self._buckets.pop(key, None)
+            return True, len(active)
+
+        self._buckets[key] = active
+        return False, len(active)
+
+    def reset(self, guild_id: str, user_id: str) -> None:
+        self._buckets.pop((guild_id, user_id), None)
+
+    def prune_all(self, now_ms: int, window_ms: int) -> None:
+        cutoff = now_ms - window_ms
+        stale_keys = [
+            key
+            for key, timestamps in self._buckets.items()
+            if not any(ts > cutoff for ts in timestamps)
+        ]
+        for key in stale_keys:
+            self._buckets.pop(key, None)
+        for key, timestamps in self._buckets.items():
+            self._buckets[key] = [ts for ts in timestamps if ts > cutoff]
+
+
+LEET_TRANS = str.maketrans(
+    {
+        "@": "a",
+        "$": "s",
+        "0": "o",
+        "1": "i",
+        "3": "e",
+        "4": "a",
+        "5": "s",
+        "7": "t",
+        "!": "i",
+    }
+)
+
+DISCORD_INVITE_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]+",
+    re.IGNORECASE,
+)
+EXPLICIT_URL_RE = re.compile(r"https?://[^\s<>)\]\"]+", re.IGNORECASE)
+SCHEMELESS_URL_RE = re.compile(
+    r"(?<![\w@/.-])"
+    r"(?P<domain>"
+    r"www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    r"|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?P<tld>[A-Za-z]{2,24})"
+    r")"
+    r"(?P<path>(?:/|\?|\#)[^\s<>)\]\"]*)?"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+COMMON_WEB_TLDS = frozenset(
+    {
+        "com",
+        "net",
+        "org",
+        "edu",
+        "gov",
+        "io",
+        "co",
+        "me",
+        "tv",
+        "gg",
+        "be",
+        "ru",
+        "su",
+        "ua",
+        "by",
+        "kz",
+        "uk",
+        "de",
+        "fr",
+        "es",
+        "it",
+        "nl",
+        "pl",
+        "us",
+        "ca",
+        "au",
+        "jp",
+        "kr",
+        "cn",
+        "in",
+        "br",
+        "info",
+        "biz",
+        "xyz",
+        "site",
+        "online",
+        "top",
+        "club",
+        "shop",
+        "store",
+        "app",
+        "dev",
+        "ai",
+        "link",
+        "click",
+        "live",
+        "pro",
+        "cc",
+        "ws",
+        "to",
+        "ly",
+        "gl",
+        "vc",
+        "fm",
+        "im",
+        "mobi",
+        "name",
+        "tech",
+        "space",
+        "fun",
+        "lol",
+        "wtf",
+        "icu",
+        "vip",
+        "win",
+        "bet",
+        "porn",
+        "xxx",
+    }
+)
+DISCORD_SYNTAX_TAG_RE = re.compile(r"<@[!&]?\d+>|<#\d+>|<\s*/[A-Za-z0-9_-]+:\d+>")
+MENTION_TAG_RE = re.compile(r"<@[!&]?\d+>")
+BROADCAST_MENTION_RE = re.compile(r"(?<!\w)@(?:everyone|here)(?!\w)", re.IGNORECASE)
+LEET_TOKEN_RE = re.compile(r"[\w@$!]+", re.UNICODE)
+
+
+def _domain_matches(hostname: str, domain: str) -> bool:
+    host = hostname.lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    target = _normalize_domain(domain)
+    if not target:
+        return False
+    return host == target or host.endswith(f".{target}")
+
+
+def _is_schemeless_link(match: re.Match[str]) -> bool:
+    domain = match.group("domain").lower()
+    tld = (match.group("tld") or "").lower()
+    has_path = bool(match.group("path"))
+    return domain.startswith("www.") or has_path or tld in COMMON_WEB_TLDS
+
+
+def _extract_link_hostnames(text: str) -> list[str]:
+    """Extract all URL hostnames from explicit (http/https) and schemeless links."""
+    hostnames: list[str] = []
+
+    def _mask_explicit(match: re.Match[str]) -> str:
+        raw_url = match.group(0).rstrip(".,;:!?")
+        try:
+            parsed = urlsplit(raw_url)
+            host = (parsed.hostname or "").lower().rstrip(".")
+        except ValueError:
+            host = ""
+        if host:
+            hostnames.append(host)
+        return " "
+
+    remainder = EXPLICIT_URL_RE.sub(_mask_explicit, text)
+
+    for match in SCHEMELESS_URL_RE.finditer(remainder):
+        if not _is_schemeless_link(match):
+            continue
+        domain = match.group("domain").lower().rstrip(".")
+        if domain:
+            hostnames.append(domain)
+
+    return hostnames
+
+
+def _strip_links(text: str) -> str:
+    """Remove detected links from prose before checking caps or character repetition."""
+    no_explicit = EXPLICIT_URL_RE.sub(" ", text)
+    return SCHEMELESS_URL_RE.sub(
+        lambda m: " " if _is_schemeless_link(m) else m.group(0),
+        no_explicit,
+    )
+
+
+@dataclass(frozen=True)
+class FilterResult:
+    violated: bool
+    rule: str | None
+    reason: str | None
+    sanitized_content: str
+
+
+class ModerationFilter:
+    """Automated chat moderation filter that ignores all standard and custom emojis."""
+
+    def __init__(self, config: dict[str, Any], rate_limiter: RateLimiter | None = None) -> None:
+        self.config = config
+        self.rate_limiter = rate_limiter or RateLimiter()
+        self._single_words: set[str] = set()
+        self._phrase_matchers: list[re.Pattern[str]] = []
+        self.set_banned_words(config.get("bannedWords", []))
+
+    def set_banned_words(self, words: list[str]) -> None:
+        cleaned = sorted(
+            {
+                w.strip().lower()
+                for w in words
+                if isinstance(w, str) and w.strip()
+            }
+        )
+        self.config["bannedWords"] = cleaned
+        self._single_words = set()
+        self._phrase_matchers = []
+
+        for entry in cleaned:
+            if not re.search(r"\s", entry):
+                self._single_words.add(entry)
+            escaped_parts = [re.escape(part) for part in entry.split()]
+            pattern = r"\s+".join(escaped_parts)
+            self._phrase_matchers.append(
+                re.compile(rf"(?<!\w){pattern}(?!\w)", re.IGNORECASE | re.UNICODE)
             )
+
+    def add_banned_word(self, word: str) -> bool:
+        normalized = word.strip().lower() if isinstance(word, str) else ""
+        if not normalized or normalized in self.config.get("bannedWords", []):
+            return False
+        self.set_banned_words([*self.config.get("bannedWords", []), normalized])
+        return True
+
+    def remove_banned_word(self, word: str) -> bool:
+        normalized = word.strip().lower() if isinstance(word, str) else ""
+        current = self.config.get("bannedWords", [])
+        if not normalized or normalized not in current:
+            return False
+        self.set_banned_words([w for w in current if w != normalized])
+        return True
+
+    def get_banned_words(self) -> list[str]:
+        return list(self.config.get("bannedWords", []))
+
+    def get_allowed_domains(self) -> list[str]:
+        return list(self.config.get("links", {}).get("allowedDomains", []))
+
+    def add_allowed_domain(self, domain: str) -> str | None:
+        normalized = _normalize_domain(domain)
+        if not normalized or "." not in normalized:
+            return None
+        links_cfg = self.config.setdefault("links", {})
+        current = list(links_cfg.get("allowedDomains", []))
+        normalized_set = {_normalize_domain(d) for d in current}
+        if normalized in normalized_set:
+            return None
+        current.append(normalized)
+        links_cfg["allowedDomains"] = sorted({_normalize_domain(d) for d in current if _normalize_domain(d)})
+        return normalized
+
+    def remove_allowed_domain(self, domain: str) -> str | None:
+        normalized = _normalize_domain(domain)
+        if not normalized:
+            return None
+        links_cfg = self.config.setdefault("links", {})
+        current = list(links_cfg.get("allowedDomains", []))
+        updated = [d for d in current if _normalize_domain(d) != normalized]
+        if len(updated) == len(current):
+            return None
+        links_cfg["allowedDomains"] = updated
+        return normalized
+
+    def evaluate_message(
+        self,
+        content: str | None,
+        *,
+        guild_id: str = "global",
+        user_id: str = "unknown",
+        is_edit: bool = False,
+        now_ms: int | None = None,
+    ) -> FilterResult:
+        """Evaluate a chat message after stripping Unicode and custom Discord emojis."""
+        sanitized = strip_emojis(content or "")
+        timestamp_ms = int(time.time() * 1000) if now_ms is None else now_ms
+
+        # 1. Mass mentions check
+        mentions_cfg = self.config.get("mentions", {})
+        if mentions_cfg.get("enabled", True):
+            tag_count = len(MENTION_TAG_RE.findall(sanitized))
+            broadcast_count = len(BROADCAST_MENTION_RE.findall(sanitized))
+            total_mentions = tag_count + broadcast_count
+            max_mentions = int(mentions_cfg.get("maxMentions", 5))
+            if total_mentions > max_mentions:
+                return FilterResult(
+                    violated=True,
+                    rule="MASS_MENTIONS",
+                    reason=(
+                        f"Exceeded the maximum allowed mentions "
+                        f"({total_mentions}/{max_mentions}) in a single message."
+                    ),
+                    sanitized_content=sanitized,
+                )
+
+        # Emoji-only messages never trigger moderation rules or rate limits
+        if not sanitized:
+            return FilterResult(
+                violated=False,
+                rule=None,
+                reason=None,
+                sanitized_content="",
+            )
+
+        # 2. Banned words & phrases (plus leetspeak evasion detection)
+        if self._has_banned_word(sanitized):
+            return FilterResult(
+                violated=True,
+                rule="BANNED_WORD",
+                reason="Used prohibited language in chat.",
+                sanitized_content=sanitized,
+            )
+
+        # 3. Unauthorized Discord invites & blocked domains
+        link_violation = self._check_links(sanitized)
+        if link_violation is not None:
+            rule, reason = link_violation
+            return FilterResult(
+                violated=True,
+                rule=rule,
+                reason=reason,
+                sanitized_content=sanitized,
+            )
+
+        # Strip Discord syntax tags and detected links before checking caps or repetition
+        plain_prose = DISCORD_SYNTAX_TAG_RE.sub(" ", sanitized)
+        plain_prose = _strip_links(plain_prose)
+        plain_prose = " ".join(plain_prose.split())
+
+        # 4. Excessive capital letters
+        caps_cfg = self.config.get("caps", {})
+        if caps_cfg.get("enabled", True) and plain_prose:
+            upper_count = sum(1 for ch in plain_prose if ch.isupper())
+            lower_count = sum(1 for ch in plain_prose if ch.islower())
+            total_letters = upper_count + lower_count
+            min_length = int(caps_cfg.get("minLength", 12))
+            max_ratio = float(caps_cfg.get("maxRatio", 0.75))
+
+            if total_letters >= min_length and (upper_count / total_letters) >= max_ratio:
+                return FilterResult(
+                    violated=True,
+                    rule="EXCESSIVE_CAPS",
+                    reason="Used excessive capital letters (shouting) in chat.",
+                    sanitized_content=sanitized,
+                )
+
+        # 5. Repetitive character or word spam
+        spam_cfg = self.config.get("spam", {})
+        if spam_cfg.get("enabled", True) and plain_prose:
+            max_repeated_chars = max(2, int(spam_cfg.get("maxRepeatedChars", 8)))
+            max_repeated_words = max(2, int(spam_cfg.get("maxRepeatedWords", 5)))
+            repeated_char_re = re.compile(rf"(\S)\1{{{max_repeated_chars - 1},}}")
+            repeated_word_re = re.compile(
+                rf"(?<!\w)(\w+)(?:\s+\1){{{max_repeated_words - 1},}}(?!\w)",
+                re.IGNORECASE | re.UNICODE,
+            )
+
+            if repeated_char_re.search(plain_prose) or repeated_word_re.search(plain_prose):
+                return FilterResult(
+                    violated=True,
+                    rule="CHARACTER_SPAM",
+                    reason="Sent repetitive character or word spam in chat.",
+                    sanitized_content=sanitized,
+                )
+
+        # 6. Rapid message flood rate-limiting (new messages only)
+        rate_cfg = self.config.get("rateLimit", {})
+        if not is_edit and rate_cfg.get("enabled", True):
+            exceeded, _ = self.rate_limiter.record_and_check(
+                guild_id,
+                user_id,
+                timestamp_ms,
+                max_messages=int(rate_cfg.get("maxMessages", 5)),
+                window_ms=int(rate_cfg.get("windowMs", 6000)),
+            )
+            if exceeded:
+                return FilterResult(
+                    violated=True,
+                    rule="MESSAGE_FLOOD",
+                    reason="Sent messages too rapidly (chat flooding).",
+                    sanitized_content=sanitized,
+                )
+
+        return FilterResult(
+            violated=False,
+            rule=None,
+            reason=None,
+            sanitized_content=sanitized,
         )
 
-    def _is_exempt(self, member: discord.Member, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> bool:
-        if member.bot:
-            return True
-        perms = member.guild_permissions
-        if perms.administrator or perms.moderate_members or perms.manage_messages:
-            return True
+    def _has_banned_word(self, sanitized: str) -> bool:
+        for matcher in self._phrase_matchers:
+            if matcher.search(sanitized):
+                return True
 
-        wl = db.get_whitelist(member.guild.id)
-        if channel.id in wl["channel"]:
-            return True
-        if isinstance(channel, discord.Thread) and channel.parent_id in wl["channel"]:
-            return True
-        if getattr(channel, "category_id", None) in wl["channel"]:
-            return True
+        if not self._single_words:
+            return False
 
-        member_role_ids = {r.id for r in member.roles}
-        if member_role_ids & wl["role"]:
-            return True
+        for raw_token in LEET_TOKEN_RE.findall(sanitized):
+            if not any(ch.isalpha() for ch in raw_token):
+                continue
+            normalized = raw_token.lower().translate(LEET_TRANS)
+            trimmed = raw_token.strip("!").lower().translate(LEET_TRANS)
+            if normalized in self._single_words or trimmed in self._single_words:
+                return True
+
         return False
 
-    async def _contains_external_invite(self, guild: discord.Guild, content: str) -> Optional[str]:
-        explicit_codes, has_third_party, short_codes = extract_invite_candidates(content)
-        if has_third_party:
-            return "Third-party Discord server invite link"
+    def _check_links(self, sanitized: str) -> tuple[str, str] | None:
+        links_cfg = self.config.get("links", {})
+        if not links_cfg.get("enabled", True):
+            return None
 
-        now = time.time()
-        # Check explicit discord.gg / discord.com/invite codes
-        for code in explicit_codes:
-            cache_key = (guild.id, code.lower())
-            cached = self._invite_cache.get(cache_key)
-            if cached and (now - cached[1]) < 600.0:
-                if cached[0]:
-                    return f"External Discord invite (`discord.gg/{code}`)"
-                continue
+        if links_cfg.get("blockDiscordInvites", True) and DISCORD_INVITE_RE.search(sanitized):
+            return ("INVITE_LINK", "Posted an unauthorized Discord server invite link.")
 
-            try:
-                inv = await self.fetch_invite(code, with_counts=False)
-                is_external = (inv.guild is None) or (inv.guild.id != guild.id)
-            except discord.NotFound:
-                # Explicit discord.gg/ link to expired/unknown invite is still unauthorized invite posting
-                is_external = True
-            except discord.HTTPException:
-                is_external = True
+        blocked_domains = links_cfg.get("blockedDomains", [])
+        allowed_domains = links_cfg.get("allowedDomains", [])
+        allowlist_only = bool(links_cfg.get("allowlistOnly", True))
 
-            self._invite_cache[cache_key] = (is_external, now)
-            if is_external:
-                return f"External Discord server invite (`discord.gg/{code}`)"
+        for hostname in _extract_link_hostnames(sanitized):
+            if any(_domain_matches(hostname, blocked) for blocked in blocked_domains):
+                return ("BLOCKED_LINK", "Posted a prohibited or suspicious link.")
 
-        # Check sneaky '.gg/code' only if Discord confirms it's a real invite to another server
-        for code in short_codes:
-            if code in explicit_codes:
-                continue
-            cache_key = (guild.id, code.lower())
-            cached = self._invite_cache.get(cache_key)
-            if cached and (now - cached[1]) < 600.0:
-                if cached[0]:
-                    return f"External Discord server invite (`.gg/{code}`)"
-                continue
-
-            try:
-                inv = await self.fetch_invite(code, with_counts=False)
-                is_external = (inv.guild is None) or (inv.guild.id != guild.id)
-            except discord.HTTPException:
-                is_external = False
-
-            self._invite_cache[cache_key] = (is_external, now)
-            if is_external:
-                return f"External Discord server invite (`.gg/{code}`)"
+            is_allowed = any(_domain_matches(hostname, allowed) for allowed in allowed_domains)
+            if allowlist_only and not is_allowed:
+                return (
+                    "UNTRUSTED_LINK",
+                    "Posted an untrusted link. Only YouTube, TikTok, and trusted websites are allowed.",
+                )
 
         return None
 
-    async def _send_mod_log(
+
+# ---------------------------------------------------------------------------
+# Warning Persistence & Public Channel Notification Service
+# ---------------------------------------------------------------------------
+
+COLOR_WARNING = discord.Color.orange()
+COLOR_ESCALATION = discord.Color.red()
+
+
+class WarningStore:
+    """JSON-backed persistence store for user moderation warnings, scoped by guild and user."""
+
+    def __init__(self, file_path: Path | str) -> None:
+        self.file_path = Path(file_path)
+        self.data: dict[str, Any] = self._load()
+
+    def add_warning(
         self,
-        guild: discord.Guild,
-        title: str,
-        color: discord.Color,
-        offender: Union[discord.Member, discord.User],
-        channel_mention: str,
+        *,
+        guild_id: str,
+        user_id: str,
+        channel_id: str,
+        moderator_id: str,
         reason: str,
-        punishment_text: str,
-        sample_content: str = "",
-        include_unmute_button: bool = False,
+        rule: str = "MANUAL_WARN",
+    ) -> tuple[dict[str, Any], int]:
+        guilds = self.data.setdefault("guilds", {})
+        users = guilds.setdefault(str(guild_id), {})
+        entries = users.setdefault(str(user_id), [])
+
+        warning = {
+            "id": uuid.uuid4().hex[:8],
+            "guildId": str(guild_id),
+            "userId": str(user_id),
+            "channelId": str(channel_id),
+            "moderatorId": str(moderator_id),
+            "reason": reason,
+            "rule": rule,
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+        }
+        entries.append(warning)
+        self._save()
+        return warning, len(entries)
+
+    def get_warnings(self, guild_id: str, user_id: str) -> list[dict[str, Any]]:
+        return list(self.data.get("guilds", {}).get(str(guild_id), {}).get(str(user_id), []))
+
+    def clear_warnings(self, guild_id: str, user_id: str) -> int:
+        guild_users = self.data.get("guilds", {}).get(str(guild_id))
+        if not guild_users or str(user_id) not in guild_users:
+            return 0
+        count = len(guild_users[str(user_id)])
+        del guild_users[str(user_id)]
+        if not guild_users:
+            del self.data["guilds"][str(guild_id)]
+        self._save()
+        return count
+
+    def _load(self) -> dict[str, Any]:
+        if not self.file_path.is_file():
+            return {"guilds": {}}
+        raw = self.file_path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {"guilds": {}}
+        parsed = json.loads(raw)
+        guilds = parsed.get("guilds")
+        return {"guilds": guilds if isinstance(guilds, dict) else {}}
+
+    def _save(self) -> None:
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        self.file_path.write_text(
+            json.dumps(self.data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+
+class WarningService:
+    """Issues warnings, handles timeout escalation, and posts public channel notifications."""
+
+    def __init__(self, warning_store: WarningStore, config: dict[str, Any]) -> None:
+        self.warning_store = warning_store
+        self.config = config
+
+    def build_public_warning_message(
+        self,
+        *,
+        warning: dict[str, Any],
+        target_user: Any,
+        moderator_user: Any,
+        total_warnings: int,
+        is_auto_mod: bool,
+        escalation_action: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a public (non-ephemeral) message payload displaying the warning reason."""
+        user_id = str(target_user.id)
+        mod_id = str(getattr(moderator_user, "id", "automod"))
+        channel_id = str(warning["channelId"])
+        created_at = datetime.fromisoformat(warning["createdAt"])
+
+        embed = discord.Embed(
+            title="⚠️ Moderation Warning",
+            description=f"<@{user_id}> received a warning in <#{channel_id}>.",
+            color=COLOR_ESCALATION if escalation_action else COLOR_WARNING,
+            timestamp=created_at,
+        )
+        embed.add_field(
+            name="Warned User",
+            value=f"<@{user_id}> ({target_user})",
+            inline=True,
+        )
+        embed.add_field(
+            name="Active Warnings",
+            value=str(total_warnings),
+            inline=True,
+        )
+        embed.add_field(
+            name="Issued By",
+            value="Automated Moderator" if is_auto_mod else f"<@{mod_id}>",
+            inline=True,
+        )
+        embed.add_field(
+            name="Reason",
+            value=warning["reason"],
+            inline=False,
+        )
+        if is_auto_mod and warning.get("rule"):
+            embed.add_field(
+                name="Rule Triggered",
+                value=str(warning["rule"]),
+                inline=True,
+            )
+        if escalation_action:
+            embed.add_field(
+                name="Escalation Action",
+                value=escalation_action,
+                inline=False,
+            )
+        embed.set_footer(text=f"Warning ID: {warning['id']}")
+
+        return {
+            "content": (
+                f"⚠️ **Moderation Warning** — <@{user_id}> has been issued a warning.\n"
+                f"**Reason:** {warning['reason']}"
+            ),
+            "embed": embed,
+            "allowed_mentions": discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=[discord.Object(id=int(user_id))],
+            ),
+        }
+
+    async def issue_warning(
+        self,
+        *,
+        guild: Any,
+        channel: Any,
+        target_user: Any,
+        target_member: Any = None,
+        moderator_user: Any,
+        reason: str | None,
+        rule: str = "MANUAL_WARN",
+        is_auto_mod: bool = False,
+        interaction: Any = None,
+    ) -> dict[str, Any]:
+        """Persist warning, apply optional timeout escalation, and notify the channel publicly."""
+        clean_reason = (
+            reason.strip()
+            if isinstance(reason, str) and reason.strip()
+            else "Violation of server chat rules."
+        )
+
+        warning, total_warnings = self.warning_store.add_warning(
+            guild_id=str(guild.id),
+            user_id=str(target_user.id),
+            channel_id=str(channel.id),
+            moderator_id=str(getattr(moderator_user, "id", "automod")),
+            reason=clean_reason,
+            rule=rule,
+        )
+
+        escalation_action: str | None = None
+        escalation_cfg = self.config.get("escalation", {})
+        threshold = int(escalation_cfg.get("timeoutThreshold", 3))
+        duration_minutes = int(escalation_cfg.get("timeoutDurationMinutes", 10))
+
+        if (
+            escalation_cfg.get("enabled", True)
+            and threshold > 0
+            and total_warnings >= threshold
+            and total_warnings % threshold == 0
+            and target_member is not None
+            and hasattr(target_member, "timeout")
+        ):
+            try:
+                await target_member.timeout(
+                    timedelta(minutes=duration_minutes),
+                    reason=f"Reached {total_warnings} warnings: {clean_reason}",
+                )
+                escalation_action = (
+                    f"User timed out for {duration_minutes} minute(s) "
+                    f"(reached {total_warnings} warnings)."
+                )
+            except discord.DiscordException:
+                pass
+
+        payload = self.build_public_warning_message(
+            warning=warning,
+            target_user=target_user,
+            moderator_user=moderator_user,
+            total_warnings=total_warnings,
+            is_auto_mod=is_auto_mod,
+            escalation_action=escalation_action,
+        )
+
+        if interaction is not None and interaction.channel_id == channel.id:
+            await interaction.response.send_message(
+                content=payload["content"],
+                embed=payload["embed"],
+                allowed_mentions=payload["allowed_mentions"],
+                ephemeral=False,
+            )
+        else:
+            await channel.send(
+                content=payload["content"],
+                embed=payload["embed"],
+                allowed_mentions=payload["allowed_mentions"],
+            )
+            if interaction is not None:
+                await interaction.response.send_message(
+                    f"Issued public warning to <@{target_user.id}> in <#{channel.id}>. "
+                    f"Reason: {clean_reason}",
+                    ephemeral=True,
+                )
+
+        return {
+            "warning": warning,
+            "total_warnings": total_warnings,
+            "escalation_action": escalation_action,
+            "payload": payload,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Ticket System (ticket-#### Auto-Prompt, Buy Rename & Staff Pings, Support)
+# ---------------------------------------------------------------------------
+
+
+def extract_ticket_number(
+    channel_name: str | None,
+    channel_prefix: str = "ticket-",
+) -> str | None:
+    """Return the numeric ticket ID if channel_name matches `<prefix><digits>`."""
+    if not isinstance(channel_name, str) or not channel_name:
+        return None
+    pattern = rf"^{re.escape(channel_prefix)}(\d+)$"
+    match = re.match(pattern, channel_name.strip(), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def build_renamed_ticket_name(
+    channel_name: str | None,
+    target_prefix: str,
+    channel_prefix: str = "ticket-",
+) -> str | None:
+    """Build `<target_prefix><digits>` from a `ticket-####` channel name."""
+    ticket_number = extract_ticket_number(channel_name, channel_prefix)
+    if ticket_number is None:
+        return None
+    return f"{target_prefix}{ticket_number}"
+
+
+def _match_member_by_username(members: Any, clean_name: str) -> Any | None:
+    target = clean_name.lower()
+    for member in members or ():
+        candidates = (
+            getattr(member, "name", None),
+            getattr(member, "global_name", None),
+            getattr(member, "display_name", None),
+        )
+        if any(isinstance(c, str) and c.lower() == target for c in candidates):
+            return member
+    return None
+
+
+async def resolve_ticket_mentions(
+    guild: Any,
+    user_targets: list[str] | None,
+    role_targets: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve usernames/IDs and role names/IDs into Discord mention strings.
+
+    Returns (mentions, unresolved_usernames).
+    """
+    mentions: list[str] = []
+    unresolved: list[str] = []
+
+    for raw_target in user_targets or []:
+        if not isinstance(raw_target, str):
+            continue
+        cleaned = raw_target.strip()
+        if not cleaned:
+            continue
+
+        id_match = re.fullmatch(r"<@!?(\d+)>|(\d+)", cleaned)
+        if id_match:
+            user_id = id_match.group(1) or id_match.group(2)
+            mention = f"<@{user_id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
+        clean_name = cleaned.lstrip("@")
+        member = _match_member_by_username(getattr(guild, "members", ()), clean_name)
+
+        if member is None and hasattr(guild, "query_members"):
+            try:
+                queried = await guild.query_members(query=clean_name, limit=10)
+                member = _match_member_by_username(queried, clean_name)
+            except Exception:
+                member = None
+
+        if member is not None:
+            mention = f"<@{member.id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
+        # Fallback: check if a role matches the name
+        role_match = None
+        for role in getattr(guild, "roles", ()) or ():
+            if isinstance(getattr(role, "name", None), str) and role.name.lower() == clean_name.lower():
+                role_match = role
+                break
+
+        if role_match is not None:
+            mention = f"<@&{role_match.id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+        else:
+            unresolved.append(clean_name)
+            mentions.append(f"@{clean_name}")
+
+    for raw_role in role_targets or []:
+        if not isinstance(raw_role, str):
+            continue
+        cleaned = raw_role.strip()
+        if not cleaned:
+            continue
+
+        role_id_match = re.fullmatch(r"<@&(\d+)>|(\d+)", cleaned)
+        if role_id_match:
+            role_id = role_id_match.group(1) or role_id_match.group(2)
+            mention = f"<@&{role_id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
+        clean_role = cleaned.lstrip("@")
+        role_obj = None
+        for role in getattr(guild, "roles", ()) or ():
+            if isinstance(getattr(role, "name", None), str) and role.name.lower() == clean_role.lower():
+                role_obj = role
+                break
+
+        if role_obj is not None:
+            mention = f"<@&{role_obj.id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+        else:
+            mentions.append(f"@{clean_role}")
+
+    return mentions, unresolved
+
+
+class TicketCategoryView(discord.ui.View):
+    """Persistent Buy / Support category selector posted in ticket-#### channels."""
+
+    def __init__(self, bot: ModerationBot, *, disabled: bool = False) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        if disabled:
+            self.disable_all()
+
+    def disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    @discord.ui.button(
+        label="Buy",
+        style=discord.ButtonStyle.success,
+        emoji="🛒",
+        custom_id="ticket_system:buy",
+    )
+    async def buy_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button[TicketCategoryView],
     ) -> None:
-        log_id = db.get_setting(guild.id, "mod_log_channel_id", None)
-        if not log_id:
+        await self.handle_buy(interaction)
+
+    @discord.ui.button(
+        label="Support",
+        style=discord.ButtonStyle.primary,
+        emoji="🛠️",
+        custom_id="ticket_system:support",
+    )
+    async def support_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button[TicketCategoryView],
+    ) -> None:
+        await self.handle_support(interaction)
+
+    async def _disable_prompt_buttons(self, interaction: discord.Interaction) -> None:
+        if interaction.message is None:
             return
-        log_ch = guild.get_channel(int(log_id))
-        if not isinstance(log_ch, discord.abc.Messageable):
+        try:
+            await interaction.message.edit(view=TicketCategoryView(self.bot, disabled=True))
+        except discord.DiscordException:
+            pass
+
+    async def handle_buy(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self._disable_prompt_buttons(interaction)
+
+        channel = interaction.channel
+        guild = interaction.guild
+        tickets_cfg = self.bot.config.get("tickets", {})
+        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+        purchase_prefix = str(tickets_cfg.get("purchasePrefix", "purchase-"))
+
+        renamed_to: str | None = None
+        if channel is not None and hasattr(channel, "edit") and hasattr(channel, "name"):
+            new_name = build_renamed_ticket_name(channel.name, purchase_prefix, channel_prefix)
+            if new_name and new_name != channel.name:
+                try:
+                    await channel.edit(
+                        name=new_name,
+                        reason=f"Ticket marked as Buy by {interaction.user}",
+                    )
+                    renamed_to = new_name
+                except discord.DiscordException as exc:
+                    LOGGER.warning(
+                        "Failed to rename ticket channel %s to %s: %s",
+                        channel.name,
+                        new_name,
+                        exc,
+                    )
+
+        buy_targets = list(tickets_cfg.get("buyPingUsers", ["furnaced_to_death", "zks8"]))
+        mentions, unresolved = await resolve_ticket_mentions(guild, buy_targets)
+        if unresolved:
+            LOGGER.warning(
+                "Could not resolve Buy ping username(s) %s to user IDs; "
+                "use `/tickets setbuypings` or enable ENABLE_MEMBERS_INTENT=true.",
+                unresolved,
+            )
+
+        ping_line = " ".join(mentions)
+        embed = discord.Embed(
+            title="🛒 Purchase Ticket",
+            description=(
+                f"{interaction.user.mention} selected **Buy**.\n"
+                "Please share what you would like to purchase and a seller will be with you shortly."
+            ),
+            color=discord.Color.green(),
+        )
+        if renamed_to:
+            embed.set_footer(text=f"Channel renamed to #{renamed_to}")
+
+        content = f"{ping_line} — New **Buy** ticket opened by {interaction.user.mention}!"
+        await interaction.followup.send(
+            content=content,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(
+                users=True,
+                roles=True,
+                everyone=False,
+            ),
+        )
+
+    async def handle_support(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self._disable_prompt_buttons(interaction)
+
+        channel = interaction.channel
+        guild = interaction.guild
+        tickets_cfg = self.bot.config.get("tickets", {})
+        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+        support_prefix = str(tickets_cfg.get("supportPrefix", "support-"))
+
+        renamed_to: str | None = None
+        if (
+            tickets_cfg.get("renameSupportChannel", False)
+            and channel is not None
+            and hasattr(channel, "edit")
+            and hasattr(channel, "name")
+        ):
+            new_name = build_renamed_ticket_name(channel.name, support_prefix, channel_prefix)
+            if new_name and new_name != channel.name:
+                try:
+                    await channel.edit(
+                        name=new_name,
+                        reason=f"Ticket marked as Support by {interaction.user}",
+                    )
+                    renamed_to = new_name
+                except discord.DiscordException as exc:
+                    LOGGER.warning(
+                        "Failed to rename support ticket channel %s to %s: %s",
+                        channel.name,
+                        new_name,
+                        exc,
+                    )
+
+        support_users = list(tickets_cfg.get("supportPingUsers", []))
+        support_roles = list(tickets_cfg.get("supportPingRoles", []))
+        mentions, _ = await resolve_ticket_mentions(guild, support_users, support_roles)
+
+        embed = discord.Embed(
+            title="🛠️ Support Ticket",
+            description=(
+                f"{interaction.user.mention} selected **Support**.\n"
+                "Please describe your issue in detail so our support team can assist you."
+            ),
+            color=discord.Color.blurple(),
+        )
+        if renamed_to:
+            embed.set_footer(text=f"Channel renamed to #{renamed_to}")
+
+        content = (
+            f"{' '.join(mentions)} — Support ticket opened by {interaction.user.mention}."
+            if mentions
+            else f"Support ticket opened by {interaction.user.mention}."
+        )
+        await interaction.followup.send(
+            content=content,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(
+                users=True,
+                roles=True,
+                everyone=False,
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Discord Bot Client & Slash Commands
+# ---------------------------------------------------------------------------
+
+
+def _configure_logging() -> logging.Logger:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] [%(levelname)s] %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout)],
+    )
+    return logging.getLogger("modbot")
+
+
+LOGGER = _configure_logging()
+
+
+class ModerationBot(commands.Bot):
+    """Discord bot with automated emoji-safe chat moderation, public warnings, and tickets."""
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        if _parse_bool_env(os.environ.get("ENABLE_MEMBERS_INTENT")) is True:
+            intents.members = True
+
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self.config = config
+        self.warning_store = WarningStore(config["warningsFilePath"])
+        self.warning_service = WarningService(self.warning_store, config)
+        self.moderation_filter = ModerationFilter(config)
+
+    async def setup_hook(self) -> None:
+        self.add_view(TicketCategoryView(self))
+
+        guild_id_raw = os.environ.get("DISCORD_GUILD_ID", "").strip()
+        try:
+            if guild_id_raw.isdigit():
+                guild_obj = discord.Object(id=int(guild_id_raw))
+                self.tree.copy_global_to(guild=guild_obj)
+                synced = await self.tree.sync(guild=guild_obj)
+                LOGGER.info(
+                    "Synced %d slash command(s) to guild %s.", len(synced), guild_id_raw
+                )
+            else:
+                synced = await self.tree.sync()
+                LOGGER.info("Synced %d global slash command(s).", len(synced))
+        except discord.DiscordException as exc:
+            LOGGER.error("Failed to sync slash commands: %s", exc)
+
+    async def on_ready(self) -> None:
+        assert self.user is not None
+        print(
+            f"[ModBot] Logged in as {self.user} (ID: {self.user.id}) "
+            f"across {len(self.guilds)} guild(s).",
+            flush=True,
+        )
+
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
+        if not isinstance(channel, discord.TextChannel):
+            return
+        await self.handle_ticket_channel_created(channel)
+
+    async def handle_ticket_channel_created(self, channel: Any) -> bool:
+        tickets_cfg = self.config.get("tickets", {})
+        if not tickets_cfg.get("enabled", True):
+            return False
+
+        channel_prefix = str(tickets_cfg.get("channelPrefix", "ticket-"))
+        if extract_ticket_number(getattr(channel, "name", None), channel_prefix) is None:
+            return False
+
+        delay = float(tickets_cfg.get("initialDelaySeconds", 1.0))
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        if extract_ticket_number(getattr(channel, "name", None), channel_prefix) is None:
+            return False
+
+        prompt_embed = discord.Embed(
+            title="Ticket Category",
+            description=(
+                "Please choose an option below:\n"
+                "• **Buy** — Purchase inquiry (pings staff & renames ticket)\n"
+                "• **Support** — General help & support"
+            ),
+            color=discord.Color.blurple(),
+        )
+        try:
+            await channel.send(
+                content="What is the ticket for?",
+                embed=prompt_embed,
+                view=TicketCategoryView(self),
+            )
+            return True
+        except discord.DiscordException as exc:
+            LOGGER.warning(
+                "Could not send ticket prompt in #%s: %s",
+                getattr(channel, "name", channel),
+                exc,
+            )
+            return False
+
+    async def on_message(self, message: discord.Message) -> None:
+        await self.handle_moderation_message(message, is_edit=False)
+
+    async def on_message_edit(
+        self, before: discord.Message, after: discord.Message
+    ) -> None:
+        if before.content == after.content:
+            return
+        await self.handle_moderation_message(after, is_edit=True)
+
+    async def handle_moderation_message(
+        self, message: discord.Message, *, is_edit: bool = False
+    ) -> str:
+        if (
+            message.guild is None
+            or message.author.bot
+            or message.webhook_id is not None
+            or message.is_system()
+        ):
+            return "ignored"
+
+        if (
+            self.config.get("exemptModerators", False)
+            and isinstance(message.author, discord.Member)
+            and message.author.guild_permissions.manage_messages
+        ):
+            return "ignored_moderator"
+
+        result = self.moderation_filter.evaluate_message(
+            message.content,
+            guild_id=str(message.guild.id),
+            user_id=str(message.author.id),
+            is_edit=is_edit,
+        )
+        if not result.violated:
+            return "clean"
+
+        if self.config.get("deleteViolatingMessages", True):
+            try:
+                await message.delete()
+            except discord.DiscordException as exc:
+                LOGGER.warning(
+                    "Could not delete violating message %s in #%s: %s",
+                    message.id,
+                    message.channel,
+                    exc,
+                )
+
+        target_member = (
+            message.author
+            if isinstance(message.author, discord.Member)
+            else message.guild.get_member(message.author.id)
+        )
+
+        await self.warning_service.issue_warning(
+            guild=message.guild,
+            channel=message.channel,
+            target_user=message.author,
+            target_member=target_member,
+            moderator_user=self.user or message.author,
+            reason=result.reason,
+            rule=result.rule or "AUTO_MOD",
+            is_auto_mod=True,
+        )
+        return "warned"
+
+
+def register_commands(bot: ModerationBot) -> None:
+    """Attach slash commands to the bot's app_commands tree."""
+
+    @bot.tree.command(
+        name="warn",
+        description="Issue a warning to a user and post a public notice with the reason in chat.",
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.describe(
+        user="The server member to warn",
+        reason="The reason for the warning (displayed publicly in the channel)",
+        channel="Channel where the warning notice should be posted (defaults to current channel)",
+    )
+    async def warn_command(
+        interaction: discord.Interaction,
+        user: discord.Member,
+        reason: app_commands.Range[str, 1, 500],
+        channel: discord.TextChannel | discord.Thread | None = None,
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.",
+                ephemeral=True,
+            )
+            return
+
+        if user.bot:
+            await interaction.response.send_message(
+                "Bots cannot be issued moderation warnings.",
+                ephemeral=True,
+            )
+            return
+
+        target_channel = channel or interaction.channel
+        if target_channel is None or not hasattr(target_channel, "send"):
+            await interaction.response.send_message(
+                "Could not resolve a valid text channel to post the warning notification.",
+                ephemeral=True,
+            )
+            return
+
+        await bot.warning_service.issue_warning(
+            guild=interaction.guild,
+            channel=target_channel,
+            target_user=user,
+            target_member=user,
+            moderator_user=interaction.user,
+            reason=reason,
+            rule="MANUAL_WARN",
+            is_auto_mod=False,
+            interaction=interaction,
+        )
+
+    @bot.tree.command(
+        name="warnings",
+        description="View recorded moderation warnings for a server member.",
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.describe(user="The member whose warnings to inspect")
+    async def warnings_command(
+        interaction: discord.Interaction,
+        user: discord.Member,
+    ) -> None:
+        if interaction.guild is None:
+            return
+
+        entries = bot.warning_store.get_warnings(str(interaction.guild.id), str(user.id))
+        if not entries:
+            await interaction.response.send_message(
+                f"{user.mention} currently has **0** recorded warnings.",
+                ephemeral=True,
+            )
+            return
+
+        recent = list(reversed(entries[-10:]))
+        lines = []
+        for entry in recent:
+            ts = int(datetime.fromisoformat(entry["createdAt"]).timestamp())
+            lines.append(
+                f"• **`{entry['id']}`** (<t:{ts}:R>) — **{entry['rule']}** "
+                f"in <#{entry['channelId']}>\n  Reason: {entry['reason']}"
+            )
+
+        embed = discord.Embed(
+            title=f"Warnings for {user}",
+            description="\n\n".join(lines),
+            color=discord.Color.orange(),
+        )
+        embed.set_footer(text=f"Total recorded warnings: {len(entries)}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @bot.tree.command(
+        name="clearwarnings",
+        description="Clear all recorded moderation warnings for a server member.",
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.describe(user="The member whose warnings should be cleared")
+    async def clearwarnings_command(
+        interaction: discord.Interaction,
+        user: discord.Member,
+    ) -> None:
+        if interaction.guild is None:
+            return
+
+        cleared = bot.warning_store.clear_warnings(str(interaction.guild.id), str(user.id))
+        msg = (
+            f"Cleared **{cleared}** warning(s) for {user.mention}."
+            if cleared > 0
+            else f"{user.mention} had no warnings to clear."
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    modfilter_group = app_commands.Group(
+        name="modfilter",
+        description="Inspect, manage, and test the automated chat moderation filter.",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
+    )
+
+    @modfilter_group.command(
+        name="status",
+        description="Show current automated moderation filter settings.",
+    )
+    async def modfilter_status(interaction: discord.Interaction) -> None:
+        cfg = bot.config
+        caps = cfg.get("caps", {})
+        spam = cfg.get("spam", {})
+        rate = cfg.get("rateLimit", {})
+        esc = cfg.get("escalation", {})
+
+        embed = discord.Embed(
+            title="Automated Chat Moderation Status",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="Emoji Immunity",
+            value="Enabled (Unicode & custom Discord emojis stripped)",
+            inline=False,
+        )
+        embed.add_field(
+            name="Banned Words Count",
+            value=str(len(bot.moderation_filter.get_banned_words())),
+            inline=True,
+        )
+        links_cfg = cfg.get("links", {})
+        allowlist_label = (
+            f"Allowlist Only ({len(bot.moderation_filter.get_allowed_domains())} trusted domains)"
+            if links_cfg.get("allowlistOnly", True)
+            else "Blocklist Only"
+        )
+        embed.add_field(
+            name="Link Filter",
+            value=f"{allowlist_label} | Invites Blocked: {bool(links_cfg.get('blockDiscordInvites', True))}",
+            inline=False,
+        )
+        embed.add_field(
+            name="Delete Violations",
+            value=str(bool(cfg.get("deleteViolatingMessages", True))),
+            inline=True,
+        )
+        embed.add_field(
+            name="Caps Filter",
+            value=(
+                f"Enabled (>= {caps.get('minLength', 12)} letters, "
+                f">= {round(float(caps.get('maxRatio', 0.75)) * 100)}% caps)"
+                if caps.get("enabled", True)
+                else "Disabled"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="Spam Filter",
+            value=(
+                f"Enabled (>= {spam.get('maxRepeatedChars', 8)} chars / "
+                f"{spam.get('maxRepeatedWords', 5)} words)"
+                if spam.get("enabled", True)
+                else "Disabled"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="Rate Limit",
+            value=(
+                f"Enabled (> {rate.get('maxMessages', 5)} msgs / {rate.get('windowMs', 6000)}ms)"
+                if rate.get("enabled", True)
+                else "Disabled"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="Timeout Escalation",
+            value=(
+                f"Every {esc.get('timeoutThreshold', 3)} warnings "
+                f"({esc.get('timeoutDurationMinutes', 10)}m)"
+                if esc.get("enabled", True)
+                else "Disabled"
+            ),
+            inline=True,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @modfilter_group.command(
+        name="addword",
+        description="Add a word or phrase to the banned-words list.",
+    )
+    @app_commands.describe(word="Word or phrase to ban")
+    async def modfilter_addword(
+        interaction: discord.Interaction,
+        word: app_commands.Range[str, 1, 100],
+    ) -> None:
+        normalized = word.strip().lower()
+        if not bot.moderation_filter.add_banned_word(normalized):
+            await interaction.response.send_message(
+                f"`{normalized}` is already in the banned-words list or invalid.",
+                ephemeral=True,
+            )
+            return
+
+        save_banned_words_override(
+            bot.moderation_filter.get_banned_words(),
+            bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Added `{normalized}` to the banned-words filter.",
+            ephemeral=True,
+        )
+
+    @modfilter_group.command(
+        name="removeword",
+        description="Remove a word or phrase from the banned-words list.",
+    )
+    @app_commands.describe(word="Word or phrase to unban")
+    async def modfilter_removeword(
+        interaction: discord.Interaction,
+        word: app_commands.Range[str, 1, 100],
+    ) -> None:
+        normalized = word.strip().lower()
+        if not bot.moderation_filter.remove_banned_word(normalized):
+            await interaction.response.send_message(
+                f"`{normalized}` was not found in the banned-words list.",
+                ephemeral=True,
+            )
+            return
+
+        save_banned_words_override(
+            bot.moderation_filter.get_banned_words(),
+            bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Removed `{normalized}` from the banned-words filter.",
+            ephemeral=True,
+        )
+
+    @modfilter_group.command(
+        name="domains",
+        description="List all trusted website domains allowed by the link filter.",
+    )
+    async def modfilter_domains(interaction: discord.Interaction) -> None:
+        domains = bot.moderation_filter.get_allowed_domains()
+        if not domains:
+            await interaction.response.send_message(
+                "No trusted domains are currently configured.",
+                ephemeral=True,
+            )
             return
 
         embed = discord.Embed(
-            title=title,
-            color=color,
-            timestamp=datetime.now(timezone.utc),
+            title="Trusted Allowed Domains (YouTube, TikTok & Trusted Sites)",
+            description="\n".join(f"• `{d}`" for d in domains),
+            color=discord.Color.blurple(),
         )
-        embed.set_author(name=f"{offender} ({offender.id})", icon_url=offender.display_avatar.url)
-        embed.add_field(name="User", value=f"{offender.mention}", inline=True)
-        embed.add_field(name="Channel", value=channel_mention, inline=True)
-        embed.add_field(name="Action", value=punishment_text[:1024], inline=True)
-        embed.add_field(name="Reason", value=reason[:1024], inline=False)
+        embed.set_footer(text=f"Total trusted domains: {len(domains)}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-        if sample_content.strip():
-            clean_sample = sample_content.replace("```", "'''").strip()
-            if len(clean_sample) > 900:
-                clean_sample = clean_sample[:900] + "…"
-            embed.add_field(name="Deleted Message", value=f"```\n{clean_sample}\n```", inline=False)
-
-        view: Optional[discord.ui.View] = None
-        if include_unmute_button:
-            view = discord.ui.View(timeout=None)
-            view.add_item(UnmuteUserButton(offender.id))
-
-        try:
-            if view is not None:
-                await log_ch.send(embed=embed, view=view)
-            else:
-                await log_ch.send(embed=embed)
-        except discord.HTTPException as exc:
-            print(f"[WARN] Could not post to mod log channel: {exc}")
-
-    async def _safe_delete(self, message: discord.Message) -> None:
-        try:
-            await message.delete()
-        except discord.HTTPException:
-            pass
-
-    async def _apply_timeout(
-        self, member: discord.Member, minutes: int, reason: str
-    ) -> tuple[bool, Optional[str]]:
-        capped_minutes = max(1, min(minutes, 40320))  # Discord max timeout is 28 days
-        try:
-            await member.timeout(timedelta(minutes=capped_minutes), reason=reason[:500])
-            return True, None
-        except discord.Forbidden:
-            return (
-                False,
-                "Bot lacks `Moderate Members` permission or its role is below this user's role!",
-            )
-        except discord.HTTPException as exc:
-            return False, str(exc)
-
-    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
-        """Catch sneaky users who send 'hi' and then edit their message into a Discord invite link!"""
-        if before.content == after.content or after.guild is None or after.author.bot:
-            return
-        if not isinstance(after.author, discord.Member):
-            return
-        if self._is_exempt(after.author, after.channel):
-            return
-        if bool(db.get_setting(after.guild.id, "anti_invite_enabled", True)):
-            inv_reason = await self._contains_external_invite(after.guild, after.content)
-            if inv_reason:
-                await self._punish_external_invite(after, f"{inv_reason} (edited message)")
-
-    async def _punish_external_invite(self, message: discord.Message, reason: str) -> None:
-        assert message.guild is not None and isinstance(message.author, discord.Member)
-        guild = message.guild
-        member = message.author
-        await self._safe_delete(message)
-
-        action_mode = str(db.get_setting(guild.id, "invite_action", "mute_1week"))
-        if action_mode == "kick":
-            try:
-                try:
-                    await member.send(
-                        f"🚫 You were **kicked** from **{guild.name}** for posting an external Discord server invite."
-                    )
-                except discord.HTTPException:
-                    pass
-                await member.kick(reason=reason)
-                punish_label = "👢 Kicked from Server"
-                pub_text = f"🚫 {member.mention} was **kicked** for posting an external Discord server invite."
-                include_unmute = False
-            except discord.HTTPException as exc:
-                punish_label = f"⚠️ Invite Deleted (Kick failed: {exc})"
-                pub_text = f"🚫 Deleted external server invite from {member.mention}."
-                include_unmute = False
-            dur_mins = 0
-        else:
-            dur_mins = 7 * 24 * 60  # 1 week = 10,080 minutes
-            ok, err = await self._apply_timeout(member, dur_mins, reason)
-            if ok:
-                punish_label = "🔇 Muted for **7 Days (1 Week)**"
-                pub_text = f"🚫 {member.mention} has been **muted for 1 week** for posting an external Discord server invite."
-                include_unmute = True
-                try:
-                    await member.send(
-                        f"🔇 You have been **muted for 1 week** in **{guild.name}** because advertising external Discord servers is not allowed."
-                    )
-                except discord.HTTPException:
-                    pass
-            else:
-                punish_label = f"⚠️ Invite Deleted (Mute failed: {err})"
-                pub_text = f"🚫 Deleted external server invite from {member.mention}."
-                include_unmute = False
-
-        db.record_action(
-            guild_id=guild.id,
-            user_id=member.id,
-            username=str(member),
-            action_type="invite_block",
-            duration_minutes=dur_mins,
-            reason=reason,
-            sample_text=message.content,
-        )
-        try:
-            await message.channel.send(pub_text, delete_after=20)
-        except discord.HTTPException:
-            pass
-
-        await self._send_mod_log(
-            guild=guild,
-            title="🚫 External Discord Invite Blocked",
-            color=discord.Color.red(),
-            offender=member,
-            channel_mention=f"<#{message.channel.id}>",
-            reason=reason,
-            punishment_text=punish_label,
-            sample_content=message.content,
-            include_unmute_button=include_unmute,
-        )
-
-    async def _punish_scam_or_raid(self, message: discord.Message, reason: str) -> None:
-        assert message.guild is not None and isinstance(message.author, discord.Member)
-        guild = message.guild
-        member = message.author
-        await self._safe_delete(message)
-
-        # Also clean up recent raid messages sent across channels in the last 20 seconds
-        recent_msgs = tracker.get_recent_messages(guild.id, member.id, seconds=20.0)
-        tracker.clear_user(guild.id, member.id)
-        for cid, mid in recent_msgs:
-            if mid == message.id:
-                continue
-            ch = guild.get_channel(cid)
-            if isinstance(ch, discord.abc.Messageable):
-                try:
-                    partial = ch.get_partial_message(mid)  # type: ignore[attr-defined]
-                    await partial.delete()
-                except Exception:
-                    pass
-
-        days = int(db.get_setting(guild.id, "scam_mute_days", 7))
-        dur_mins = days * 24 * 60
-        ok, err = await self._apply_timeout(member, dur_mins, reason)
-        if ok:
-            punish_label = f"🔇 Muted for **{days} Days**"
-            pub_text = f"🛡️ {member.mention} was **muted for {days} days** (Scam / Multi-Channel Spam Protection)."
-            include_unmute = True
-        else:
-            punish_label = f"⚠️ Deleted Scam/Raid (Mute failed: {err})"
-            pub_text = f"🛡️ Blocked scam/raid spam from {member.mention}."
-            include_unmute = False
-
-        db.record_action(
-            guild_id=guild.id,
-            user_id=member.id,
-            username=str(member),
-            action_type="scam_mute",
-            duration_minutes=dur_mins,
-            reason=reason,
-            sample_text=message.content,
-        )
-        try:
-            await message.channel.send(pub_text, delete_after=20)
-        except discord.HTTPException:
-            pass
-
-        await self._send_mod_log(
-            guild=guild,
-            title="🛡️ Scam / Multi-Channel Raid Blocked",
-            color=discord.Color.dark_red(),
-            offender=member,
-            channel_mention=f"<#{message.channel.id}>",
-            reason=reason,
-            punishment_text=punish_label,
-            sample_content=message.content,
-            include_unmute_button=include_unmute,
-        )
-
-    async def _handle_spam_violation(self, message: discord.Message, reason: str) -> None:
-        assert message.guild is not None and isinstance(message.author, discord.Member)
-        guild = message.guild
-        member = message.author
-        await self._safe_delete(message)
-
-        max_warns = max(1, int(db.get_setting(guild.id, "max_warnings", 3)))
-        strikes = db.add_warning(
-            guild_id=guild.id,
-            user_id=member.id,
-            username=str(member),
-            reason=reason,
-        )
-
-        if strikes < max_warns:
-            warn_msg = (
-                f"⚠️ {member.mention} — **Warning `{strikes}/{max_warns}`**: {reason}.\n"
-                f"*Stop spamming or typing random letters — at `{max_warns}/{max_warns}` warnings you will be muted!*"
-            )
-            try:
-                await message.channel.send(warn_msg, delete_after=14)
-            except discord.HTTPException:
-                pass
-
-            await self._send_mod_log(
-                guild=guild,
-                title=f"⚠️ Auto-Mod Warning ({strikes}/{max_warns})",
-                color=discord.Color.orange(),
-                offender=member,
-                channel_mention=f"<#{message.channel.id}>",
-                reason=reason,
-                punishment_text=f"Warning `{strikes}/{max_warns}` (Message Deleted)",
-                sample_content=message.content,
-                include_unmute_button=False,
-            )
-            return
-
-        # Reached 3/3 warnings -> Auto-Mute!
-        db.clear_active_warnings(guild.id, member.id)
-        tracker.clear_user(guild.id, member.id)
-
-        base_mins = max(1, int(db.get_setting(guild.id, "spam_mute_minutes", 60)))
-        escalate = bool(db.get_setting(guild.id, "escalate_repeat_mutes", True))
-        prior_mutes = db.count_recent_spam_mutes(guild.id, member.id, hours=24.0)
-
-        if escalate and prior_mutes == 1:
-            mute_mins = max(base_mins, 360)   # 2nd mute in 24h -> 6 hours
-        elif escalate and prior_mutes >= 2:
-            mute_mins = max(base_mins, 1440)  # 3rd+ mute in 24h -> 24 hours
-        else:
-            mute_mins = base_mins             # 1st mute -> 1 hour (60 mins)
-
-        dur_str = format_duration(mute_mins)
-        ok, err = await self._apply_timeout(
-            member, mute_mins, f"Reached {max_warns}/{max_warns} spam warnings ({reason})"
-        )
-        db.record_action(
-            guild_id=guild.id,
-            user_id=member.id,
-            username=str(member),
-            action_type="spam_mute",
-            duration_minutes=mute_mins,
-            reason=f"Reached {max_warns}/{max_warns} warnings: {reason}",
-            sample_text=message.content,
-        )
-
-        if ok:
-            pub_text = (
-                f"🔇 {member.mention} reached **`{max_warns}/{max_warns}` warnings** ({reason}) "
-                f"and has been **muted for {dur_str}**!"
-            )
-            punish_label = f"🔇 Muted for **{dur_str}** (`{max_warns}/{max_warns}` strikes)"
-            include_unmute = True
-            try:
-                await member.send(
-                    f"🔇 You reached **{max_warns}/{max_warns} spam warnings** in **{guild.name}** and have been **muted for {dur_str}**.\n"
-                    f"Reason: {reason}"
-                )
-            except discord.HTTPException:
-                pass
-        else:
-            pub_text = f"⚠️ {member.mention} hit `{max_warns}/{max_warns}` warnings, but mute failed (`{err}`)."
-            punish_label = f"⚠️ Mute Failed: {err}"
-            include_unmute = False
-
-        try:
-            await message.channel.send(pub_text, delete_after=25)
-        except discord.HTTPException:
-            pass
-
-        await self._send_mod_log(
-            guild=guild,
-            title=f"🔇 Spammer Auto-Muted ({dur_str})",
-            color=discord.Color.red(),
-            offender=member,
-            channel_mention=f"<#{message.channel.id}>",
-            reason=f"Hit {max_warns}/{max_warns} strikes — latest: {reason}",
-            punishment_text=punish_label,
-            sample_content=message.content,
-            include_unmute_button=include_unmute,
-        )
-
-    async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot or message.guild is None or message.webhook_id is not None:
-            return
-        if not isinstance(message.author, discord.Member):
-            return
-        if self._is_exempt(message.author, message.channel):
-            return
-
-        guild_id = message.guild.id
-        content = message.content or ""
-
-        # 1) External Discord Server Invite Filter (Highest Priority -> 1-Week Mute)
-        if content and bool(db.get_setting(guild_id, "anti_invite_enabled", True)):
-            inv_reason = await self._contains_external_invite(message.guild, content)
-            if inv_reason:
-                await self._punish_external_invite(message, inv_reason)
-                return
-
-        # 2) Phishing / Scam Bait Pattern Filter (7-Day Mute)
-        if content and bool(db.get_setting(guild_id, "anti_scam_enabled", True)):
-            if SCAM_PHISHING_RE.search(content):
-                await self._punish_scam_or_raid(message, "Suspected Nitro/Steam phishing scam link")
-                return
-
-        # 3) Rolling History Check (Cross-channel raid OR slowmode copy-paste / short-char farming)
-        kind, hist_reason = tracker.record_and_analyze(
-            guild_id=guild_id,
-            user_id=message.author.id,
-            channel_id=message.channel.id,
-            message_id=message.id,
-            content=content,
-        )
-        if kind == "raid" and bool(db.get_setting(guild_id, "anti_scam_enabled", True)):
-            await self._punish_scam_or_raid(message, hist_reason or "Cross-channel spam raid")
-            return
-
-        if not bool(db.get_setting(guild_id, "anti_spam_enabled", True)):
-            return
-
-        if kind == "spam" and hist_reason:
-            await self._handle_spam_violation(message, hist_reason)
-            return
-
-        # 4) Single-Message Gibberish / Flood Check ('a a a a a a', 'aaaaaaaa', 'asdfghjkl')
-        mention_count = len(message.raw_mentions) + len(message.raw_role_mentions)
-        single_reason = check_single_message_spam(content, mention_count)
-        if single_reason:
-            tracker._last_punished_at[(guild_id, message.author.id)] = time.time()
-            await self._handle_spam_violation(message, single_reason)
-
-
-bot = AetherionModBot()
-
-
-@bot.tree.error
-async def on_app_command_error(
-    interaction: discord.Interaction, error: app_commands.AppCommandError
-) -> None:
-    print(f"[ERROR] Slash command /{interaction.command.name if interaction.command else '?'} failed:")
-    traceback.print_exception(type(error), error, error.__traceback__)
-    err_msg = f"⚠️ Command error: `{error}`"
-    try:
-        if interaction.response.is_done():
-            await interaction.followup.send(err_msg, ephemeral=True)
-        else:
-            await interaction.response.send_message(err_msg, ephemeral=True)
-    except discord.HTTPException:
-        pass
-
-
-# =====================================================================
-# MODERATION SLASH COMMANDS
-# =====================================================================
-
-
-@bot.tree.command(name="modstatus", description="[Mod] View Auto-Mod settings, whitelists, and recent punishments")
-@app_commands.default_permissions(moderate_members=True)
-async def modstatus_cmd(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        await interaction.followup.send("⚠️ Server-only command.", ephemeral=True)
-        return
-
-    gid = interaction.guild.id
-    cfg = db.get_guild_settings(gid)
-    wl = db.get_whitelist(gid)
-    recent = db.get_recent_guild_actions(gid, limit=8)
-
-    log_ch = f"<#{cfg['mod_log_channel_id']}>" if cfg.get("mod_log_channel_id") else "*Not set (`/setmodlog`)*"
-    inv_act = "1-Week Mute (`7d`)" if cfg.get("invite_action") == "mute_1week" else "Kick from Server"
-    esc_txt = "On (`1h → 6h → 24h`)" if cfg.get("escalate_repeat_mutes") else "Off"
-
-    embed = discord.Embed(title="🛡️ Aetherion Auto-Mod Dashboard", color=discord.Color.blurple())
-    embed.add_field(
-        name="⚙️ Active Protections",
-        value=(
-            f"• Anti-Spam / Anti-Gibberish: **`{'ON' if cfg['anti_spam_enabled'] else 'OFF'}`**\n"
-            f"• Spam Punishment: **`{cfg['max_warnings']}` warnings → `{format_duration(int(cfg['spam_mute_minutes']))}` mute**\n"
-            f"• Repeat Offender Escalation: **{esc_txt}**\n"
-            f"• Warning Expiry: **`{cfg['warning_decay_hours']}h`**\n"
-            f"• External Invite Blocker: **`{'ON' if cfg['anti_invite_enabled'] else 'OFF'}`** → **{inv_act}**\n"
-            f"• Scam / Raid Blocker: **`{'ON' if cfg['anti_scam_enabled'] else 'OFF'}`** → **`{cfg['scam_mute_days']}d` mute**\n"
-            f"• Mod Log Channel: {log_ch}"
-        )[:1024],
-        inline=False,
+    @modfilter_group.command(
+        name="adddomain",
+        description="Add a trusted website domain to the link allowlist.",
     )
-
-    ch_list = ", ".join(f"<#{cid}>" for cid in list(wl["channel"])[:10]) or "None"
-    role_list = ", ".join(f"<@&{rid}>" for rid in list(wl["role"])[:10]) or "None"
-    embed.add_field(
-        name="✅ Whitelisted (Bypass Auto-Mod)",
-        value=f"• **Channels:** {ch_list}\n• **Roles:** {role_list}"[:1024],
-        inline=False,
-    )
-
-    if recent:
-        lines = []
-        used = 0
-        for r in recent:
-            ts = int(r["created_at"] or 0)
-            dur = f" (`{format_duration(int(r['duration_minutes']))}`)" if r["duration_minutes"] else ""
-            line = f"• <@{r['user_id']}> — **{r['action_type']}**{dur} (<t:{ts}:R>)"
-            if used + len(line) + 1 > 980:
-                break
-            lines.append(line)
-            used += len(line) + 1
-        embed.add_field(name="📋 Recent Mod Actions", value="\n".join(lines), inline=False)
-    else:
-        embed.add_field(name="📋 Recent Mod Actions", value="*No punishments logged yet.*", inline=False)
-
-    await interaction.followup.send(embed=embed, ephemeral=True)
-
-
-@bot.tree.command(name="setmodlog", description="[Admin] Set the staff channel where spam mutes, deleted invites & Unmute buttons appear")
-@app_commands.default_permissions(administrator=True)
-async def setmodlog_cmd(
-    interaction: discord.Interaction,
-    channel: Optional[discord.TextChannel] = None,
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        await interaction.followup.send("⚠️ Server-only command.", ephemeral=True)
-        return
-
-    if channel is None:
-        db.set_setting(interaction.guild.id, "mod_log_channel_id", None)
-        await interaction.followup.send("📋 Mod log channel disabled.", ephemeral=True)
-    else:
-        db.set_setting(interaction.guild.id, "mod_log_channel_id", channel.id)
-        await interaction.followup.send(
-            f"✅ Mod logs (with 1-click **🔓 Unmute** buttons) will now post in {channel.mention}!",
-            ephemeral=True,
-        )
-
-
-@bot.tree.command(name="purge", description="[Mod] Bulk-delete recent spam messages in this channel")
-@app_commands.default_permissions(manage_messages=True)
-@app_commands.describe(
-    amount="Number of messages to delete (1 to 100)",
-    user="Optional: only delete messages sent by this specific user",
-)
-async def purge_cmd(
-    interaction: discord.Interaction,
-    amount: app_commands.Range[int, 1, 100],
-    user: Optional[discord.Member] = None,
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if not isinstance(interaction.channel, (discord.TextChannel, discord.VoiceChannel, discord.Thread)):
-        await interaction.followup.send("⚠️ Cannot purge messages in this channel type.", ephemeral=True)
-        return
-
-    try:
-        if user is not None:
-            deleted = await interaction.channel.purge(limit=amount, check=lambda m: m.author.id == user.id)
-            target_txt = f" from {user.mention}"
-        else:
-            deleted = await interaction.channel.purge(limit=amount)
-            target_txt = ""
-    except discord.Forbidden:
-        await interaction.followup.send("⚠️ Bot needs `Manage Messages` & `Read Message History` permissions!", ephemeral=True)
-        return
-    except discord.HTTPException as exc:
-        await interaction.followup.send(f"⚠️ Purge error: `{exc}`", ephemeral=True)
-        return
-
-    await interaction.followup.send(
-        f"🧹 Purged **{len(deleted)}** message(s){target_txt}!",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="warn", description="[Mod] Manually warn a user (auto-mutes at 3/3 warnings)")
-@app_commands.default_permissions(moderate_members=True)
-async def warn_cmd(
-    interaction: discord.Interaction,
-    user: discord.Member,
-    reason: str = "Spamming / breaking chat rules",
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    if user.bot or user.guild_permissions.administrator:
-        await interaction.followup.send("⚠️ Cannot warn bots or Administrators.", ephemeral=True)
-        return
-
-    gid = interaction.guild.id
-    max_warns = max(1, int(db.get_setting(gid, "max_warnings", 3)))
-    strikes = db.add_warning(gid, user.id, str(user), reason, moderator_id=interaction.user.id)
-
-    if strikes >= max_warns:
-        db.clear_active_warnings(gid, user.id)
-        mute_mins = max(1, int(db.get_setting(gid, "spam_mute_minutes", 60)))
-        dur_str = format_duration(mute_mins)
-        ok, err = await bot._apply_timeout(user, mute_mins, f"Reached {max_warns}/{max_warns} warnings ({reason})")
-        db.record_action(gid, user.id, str(user), "manual_warn_mute", mute_mins, reason)
-        if ok:
-            await interaction.followup.send(
-                f"🔇 {user.mention} hit **`{strikes}/{max_warns}` warnings** and was **muted for {dur_str}**!",
+    @app_commands.describe(domain="Domain or URL to trust (e.g. twitch.tv)")
+    async def modfilter_adddomain(
+        interaction: discord.Interaction,
+        domain: app_commands.Range[str, 3, 120],
+    ) -> None:
+        added = bot.moderation_filter.add_allowed_domain(domain)
+        if not added:
+            await interaction.response.send_message(
+                f"`{domain.strip().lower()}` is invalid or already in the trusted domains list.",
                 ephemeral=True,
             )
-            await bot._send_mod_log(
-                guild=interaction.guild,
-                title=f"🔇 User Muted at {max_warns}/{max_warns} Warnings",
-                color=discord.Color.red(),
-                offender=user,
-                channel_mention=f"Manual warn by {interaction.user.mention}",
-                reason=reason,
-                punishment_text=f"Muted for **{dur_str}**",
-                include_unmute_button=True,
-            )
-        else:
-            await interaction.followup.send(f"⚠️ Reached `{strikes}/{max_warns}`, but mute failed: `{err}`", ephemeral=True)
-    else:
-        await interaction.followup.send(
-            f"⚠️ Warned {user.mention} (**`{strikes}/{max_warns}`**) — Reason: *{reason}*",
+            return
+
+        save_moderation_overrides(
+            allowed_domains=bot.moderation_filter.get_allowed_domains(),
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Added `{added}` to the trusted website allowlist.",
             ephemeral=True,
         )
-        try:
-            await user.send(
-                f"⚠️ You received **Warning {strikes}/{max_warns}** in **{interaction.guild.name}**: {reason}"
+
+    @modfilter_group.command(
+        name="removedomain",
+        description="Remove a website domain from the trusted allowlist.",
+    )
+    @app_commands.describe(domain="Domain to remove from the allowlist")
+    async def modfilter_removedomain(
+        interaction: discord.Interaction,
+        domain: app_commands.Range[str, 3, 120],
+    ) -> None:
+        removed = bot.moderation_filter.remove_allowed_domain(domain)
+        if not removed:
+            await interaction.response.send_message(
+                f"`{domain.strip().lower()}` was not found in the trusted domains list.",
+                ephemeral=True,
             )
-        except discord.HTTPException:
-            pass
+            return
 
-
-@bot.tree.command(name="warnings", description="[Mod] Check a user's active warnings and punishment history")
-@app_commands.default_permissions(moderate_members=True)
-async def warnings_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    gid = interaction.guild.id
-    max_warns = int(db.get_setting(gid, "max_warnings", 3))
-    warns = db.get_active_warnings(gid, user.id)
-    actions = db.get_user_actions(gid, user.id, limit=8)
-
-    embed = discord.Embed(
-        title=f"📋 Mod Record — {user.display_name}",
-        description=f"**Active Warnings:** `{len(warns)} / {max_warns}`",
-        color=discord.Color.orange() if warns else discord.Color.green(),
-    )
-    if warns:
-        w_lines = [f"• <t:{int(w['created_at'])}:R> — {w['reason'][:120]}" for w in warns[:8]]
-        embed.add_field(name="⚠️ Active Strikes", value="\n".join(w_lines)[:1024], inline=False)
-    if actions:
-        a_lines = []
-        for a in actions[:8]:
-            dur = f" (`{format_duration(int(a['duration_minutes']))}`)" if a["duration_minutes"] else ""
-            a_lines.append(f"• <t:{int(a['created_at'])}:R> — **{a['action_type']}**{dur}: {a['reason'][:90]}")
-        embed.add_field(name="🔇 Past Punishments", value="\n".join(a_lines)[:1024], inline=False)
-
-    await interaction.followup.send(embed=embed, ephemeral=True)
-
-
-@bot.tree.command(name="clearwarns", description="[Mod] Clear all active warnings for a user")
-@app_commands.default_permissions(moderate_members=True)
-async def clearwarns_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    cleared = db.clear_active_warnings(interaction.guild.id, user.id)
-    tracker.clear_user(interaction.guild.id, user.id)
-    await interaction.followup.send(
-        f"✅ Cleared **{cleared}** active warning(s) for {user.mention}.",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="mute", description="[Mod] Timeout (mute) a user for a custom number of minutes/hours/days")
-@app_commands.default_permissions(moderate_members=True)
-@app_commands.describe(
-    user="Member to mute",
-    duration="Choose a preset mute duration",
-    reason="Reason for the mute",
-)
-async def mute_cmd(
-    interaction: discord.Interaction,
-    user: discord.Member,
-    duration: Literal["10m", "1h", "6h", "24h", "7d"] = "1h",
-    reason: str = "Muted by moderator",
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    if user.guild_permissions.administrator:
-        await interaction.followup.send("⚠️ Cannot timeout an Administrator.", ephemeral=True)
-        return
-
-    dur_map = {"10m": 10, "1h": 60, "6h": 360, "24h": 1440, "7d": 10080}
-    mins = dur_map[duration]
-    dur_str = format_duration(mins)
-
-    ok, err = await bot._apply_timeout(user, mins, f"{reason} (by {interaction.user})")
-    if not ok:
-        await interaction.followup.send(f"⚠️ Could not mute user: `{err}`", ephemeral=True)
-        return
-
-    db.record_action(interaction.guild.id, user.id, str(user), "manual_mute", mins, reason)
-    await interaction.followup.send(
-        f"🔇 Muted {user.mention} for **{dur_str}** — Reason: *{reason}*",
-        ephemeral=True,
-    )
-    await bot._send_mod_log(
-        guild=interaction.guild,
-        title=f"🔇 Manual Mute ({dur_str})",
-        color=discord.Color.red(),
-        offender=user,
-        channel_mention=f"By {interaction.user.mention}",
-        reason=reason,
-        punishment_text=f"Muted for **{dur_str}**",
-        include_unmute_button=True,
-    )
-
-
-@bot.tree.command(name="unmute", description="[Mod] Remove timeout (unmute) from a user immediately")
-@app_commands.default_permissions(moderate_members=True)
-async def unmute_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    try:
-        await user.timeout(None, reason=f"Unmuted by {interaction.user}")
-    except discord.HTTPException as exc:
-        await interaction.followup.send(f"⚠️ Failed to unmute: `{exc}`", ephemeral=True)
-        return
-
-    tracker.clear_user(interaction.guild.id, user.id)
-    await interaction.followup.send(f"🔓 Unmuted {user.mention}!", ephemeral=True)
-
-
-@bot.tree.command(name="whitelist", description="[Admin] Exempt a channel or role from Auto-Mod & Invite Blocker")
-@app_commands.default_permissions(administrator=True)
-async def whitelist_cmd(
-    interaction: discord.Interaction,
-    action: Literal["add", "remove", "list"],
-    channel: Optional[Union[discord.TextChannel, discord.VoiceChannel, discord.CategoryChannel]] = None,
-    role: Optional[discord.Role] = None,
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    gid = interaction.guild.id
-
-    if action == "list" or (channel is None and role is None):
-        wl = db.get_whitelist(gid)
-        ch_str = ", ".join(f"<#{c}>" for c in wl["channel"]) or "None"
-        ro_str = ", ".join(f"<@&{r}>" for r in wl["role"]) or "None"
-        await interaction.followup.send(
-            f"✅ **Whitelisted Channels:** {ch_str}\n✅ **Whitelisted Roles:** {ro_str}",
+        save_moderation_overrides(
+            allowed_domains=bot.moderation_filter.get_allowed_domains(),
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        await interaction.response.send_message(
+            f"Removed `{removed}` from the trusted website allowlist.",
             ephemeral=True,
         )
-        return
 
-    msgs = []
-    if channel is not None:
-        if action == "add":
-            db.add_whitelist(gid, "channel", channel.id)
-            msgs.append(f"Added channel <#{channel.id}> to whitelist.")
-        else:
-            db.remove_whitelist(gid, "channel", channel.id)
-            msgs.append(f"Removed channel <#{channel.id}> from whitelist.")
-    if role is not None:
-        if action == "add":
-            db.add_whitelist(gid, "role", role.id)
-            msgs.append(f"Added role {role.mention} to whitelist.")
-        else:
-            db.remove_whitelist(gid, "role", role.id)
-            msgs.append(f"Removed role {role.mention} from whitelist.")
+    @modfilter_group.command(
+        name="test",
+        description="Dry-run a sample message against the emoji-safe moderation filter.",
+    )
+    @app_commands.describe(message="Sample chat text to evaluate")
+    async def modfilter_test(
+        interaction: discord.Interaction,
+        message: app_commands.Range[str, 1, 1000],
+    ) -> None:
+        sanitized = strip_emojis(message)
+        result = bot.moderation_filter.evaluate_message(
+            message,
+            guild_id=str(interaction.guild_id or "dryrun"),
+            user_id="modfilter-dryrun",
+            is_edit=True,
+        )
 
-    await interaction.followup.send("✅ " + " ".join(msgs), ephemeral=True)
+        embed = discord.Embed(
+            title="Moderation Filter Dry-Run",
+            color=discord.Color.red() if result.violated else discord.Color.green(),
+        )
+        embed.add_field(
+            name="Sanitized Text (Emojis Ignored)",
+            value=f"`{sanitized}`" if sanitized else "*(empty — emojis only)*",
+            inline=False,
+        )
+        embed.add_field(
+            name="Verdict",
+            value=f"Flagged ({result.rule})" if result.violated else "Clean (No Violation)",
+            inline=True,
+        )
+        embed.add_field(
+            name="Reason",
+            value=result.reason or "None",
+            inline=True,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    bot.tree.add_command(modfilter_group)
 
-@bot.tree.command(name="automod", description="[Admin] Customize Auto-Mod warnings, mute durations, and invite punishment")
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(
-    anti_spam="Enable or disable spam & gibberish detection",
-    anti_invite="Enable or disable external Discord server invite blocker",
-    anti_scam="Enable or disable phishing & cross-channel raid blocker",
-    max_warnings="How many warnings before auto-mute (default: 3)",
-    spam_mute_minutes="Mute duration in minutes at max warnings (default: 60 = 1 hour)",
-    invite_action="Punishment for external server invites: mute_1week (default) or kick",
-    escalate_repeat_mutes="Escalate repeat mutes in 24h (1h -> 6h -> 24h)",
-)
-async def automod_cmd(
-    interaction: discord.Interaction,
-    anti_spam: Optional[bool] = None,
-    anti_invite: Optional[bool] = None,
-    anti_scam: Optional[bool] = None,
-    max_warnings: Optional[app_commands.Range[int, 1, 10]] = None,
-    spam_mute_minutes: Optional[app_commands.Range[int, 1, 10080]] = None,
-    invite_action: Optional[Literal["mute_1week", "kick"]] = None,
-    escalate_repeat_mutes: Optional[bool] = None,
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if interaction.guild is None:
-        return
-    gid = interaction.guild.id
-
-    if anti_spam is not None:
-        db.set_setting(gid, "anti_spam_enabled", anti_spam)
-    if anti_invite is not None:
-        db.set_setting(gid, "anti_invite_enabled", anti_invite)
-    if anti_scam is not None:
-        db.set_setting(gid, "anti_scam_enabled", anti_scam)
-    if max_warnings is not None:
-        db.set_setting(gid, "max_warnings", max_warnings)
-    if spam_mute_minutes is not None:
-        db.set_setting(gid, "spam_mute_minutes", spam_mute_minutes)
-    if invite_action is not None:
-        db.set_setting(gid, "invite_action", invite_action)
-    if escalate_repeat_mutes is not None:
-        db.set_setting(gid, "escalate_repeat_mutes", escalate_repeat_mutes)
-
-    cfg = db.get_guild_settings(gid)
-    await interaction.followup.send(
-        f"✅ **Auto-Mod Settings Updated!**\n"
-        f"• Anti-Spam: **`{cfg['anti_spam_enabled']}`** (`{cfg['max_warnings']}` warnings → `{format_duration(int(cfg['spam_mute_minutes']))}` mute)\n"
-        f"• Escalate Repeat Mutes: **`{cfg['escalate_repeat_mutes']}`**\n"
-        f"• External Invite Blocker: **`{cfg['anti_invite_enabled']}`** → **`{cfg['invite_action']}`**\n"
-        f"• Scam / Raid Blocker: **`{cfg['anti_scam_enabled']}`**",
-        ephemeral=True,
+    tickets_group = app_commands.Group(
+        name="tickets",
+        description="Inspect and configure automated ticket-#### triage & staff pings.",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
     )
 
+    @tickets_group.command(
+        name="status",
+        description="Show current ticket system configuration and ping targets.",
+    )
+    async def tickets_status(interaction: discord.Interaction) -> None:
+        tcfg = bot.config.get("tickets", {})
+        buy_pings = tcfg.get("buyPingUsers", [])
+        support_users = tcfg.get("supportPingUsers", [])
+        support_roles = tcfg.get("supportPingRoles", [])
 
-def run_bot() -> None:
+        embed = discord.Embed(
+            title="Ticket System Status",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="Enabled",
+            value=str(bool(tcfg.get("enabled", True))),
+            inline=True,
+        )
+        embed.add_field(
+            name="Trigger Pattern",
+            value=f"`{tcfg.get('channelPrefix', 'ticket-')}####`",
+            inline=True,
+        )
+        embed.add_field(
+            name="Buy Rename Prefix",
+            value=f"`{tcfg.get('purchasePrefix', 'purchase-')}####`",
+            inline=True,
+        )
+        embed.add_field(
+            name="Buy Ping Targets",
+            value=", ".join(f"`{u}`" for u in buy_pings) if buy_pings else "None",
+            inline=False,
+        )
+        embed.add_field(
+            name="Support Ping Targets",
+            value=(
+                ", ".join([*(f"`{u}`" for u in support_users), *(f"`role:{r}`" for r in support_roles)])
+                or "None"
+            ),
+            inline=False,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @tickets_group.command(
+        name="setbuypings",
+        description="Set the exact members to ping when a buyer clicks Buy.",
+    )
+    @app_commands.describe(
+        user1="First staff member to ping on Buy",
+        user2="Second staff member to ping on Buy (optional)",
+        user3="Third staff member to ping on Buy (optional)",
+    )
+    async def tickets_setbuypings(
+        interaction: discord.Interaction,
+        user1: discord.Member,
+        user2: discord.Member | None = None,
+        user3: discord.Member | None = None,
+    ) -> None:
+        selected = [u for u in (user1, user2, user3) if u is not None]
+        user_ids = list(dict.fromkeys(str(u.id) for u in selected))
+        bot.config.setdefault("tickets", {})["buyPingUsers"] = user_ids
+        save_moderation_overrides(
+            tickets_updates={"buyPingUsers": user_ids},
+            overrides_path=bot.config.get("overridesPath"),
+        )
+        mentions = " ".join(u.mention for u in selected)
+        await interaction.response.send_message(
+            f"Updated **Buy** ticket pings to: {mentions}",
+            ephemeral=True,
+        )
+
+    @tickets_group.command(
+        name="setsupportpings",
+        description="Configure optional role or member to ping when Support is clicked.",
+    )
+    @app_commands.describe(
+        role="Support role to ping (omit both options to clear support pings)",
+        user="Support member to ping (optional)",
+    )
+    async def tickets_setsupportpings(
+        interaction: discord.Interaction,
+        role: discord.Role | None = None,
+        user: discord.Member | None = None,
+    ) -> None:
+        role_ids = [str(role.id)] if role is not None else []
+        user_ids = [str(user.id)] if user is not None else []
+        tickets_cfg = bot.config.setdefault("tickets", {})
+        tickets_cfg["supportPingRoles"] = role_ids
+        tickets_cfg["supportPingUsers"] = user_ids
+        save_moderation_overrides(
+            tickets_updates={
+                "supportPingRoles": role_ids,
+                "supportPingUsers": user_ids,
+            },
+            overrides_path=bot.config.get("overridesPath"),
+        )
+
+        if not role_ids and not user_ids:
+            await interaction.response.send_message(
+                "Cleared **Support** ticket pings.",
+                ephemeral=True,
+            )
+            return
+
+        targets = [*( [role.mention] if role else [] ), *( [user.mention] if user else [] )]
+        await interaction.response.send_message(
+            f"Updated **Support** ticket pings to: {' '.join(targets)}",
+            ephemeral=True,
+        )
+
+    bot.tree.add_command(tickets_group)
+
+    @bot.tree.error
+    async def on_app_command_error(
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        LOGGER.error("Slash command error: %s", error)
+        msg = "You do not have permission or an error occurred running this command."
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
+
+def create_bot(config: dict[str, Any] | None = None) -> ModerationBot:
+    """Create and configure the ModerationBot instance with slash commands registered."""
+    resolved_config = config if config is not None else load_config()
+    bot = ModerationBot(resolved_config)
+    register_commands(bot)
+    return bot
+
+
+def main() -> None:
+    _load_env_file()
     token = (
-        os.getenv("DISCORD_TOKEN")
-        or os.getenv("BOT_TOKEN")
-        or os.getenv("TOKEN")
+        os.environ.get("DISCORD_TOKEN")
+        or os.environ.get("BOT_TOKEN")
+        or os.environ.get("TOKEN")
         or ""
     ).strip()
-    if not token or token == "YOUR_BOT_TOKEN_HERE":
-        print("=" * 65)
-        print("[ERROR] Missing Discord Bot Token!")
-        print("Add BOT_TOKEN (or DISCORD_TOKEN) in Bothost.ru Environment Variables!")
-        print("=" * 65)
+
+    if not token or token == "your_bot_token_here":
+        print(
+            "[ModBot] Error: DISCORD_TOKEN (or BOT_TOKEN) is not set. "
+            "Set it in Bothost.ru environment variables or in a .env file.",
+            file=sys.stderr,
+            flush=True,
+        )
         sys.exit(1)
 
-    try:
-        bot.run(token)
-    except discord.PrivilegedIntentsRequired:
-        print("=" * 70)
-        print("[ERROR] 'MESSAGE CONTENT INTENT' is NOT enabled for your Mod Bot!")
-        print("Fix this in 10 seconds:")
-        print("  1. Open https://discord.com/developers/applications")
-        print("  2. Click your Mod Bot -> 'Bot' tab on the left")
-        print("  3. Scroll down to 'Privileged Gateway Intents'")
-        print("  4. Turn ON 'MESSAGE CONTENT INTENT' and click Save Changes!")
-        print("=" * 70)
-        sys.exit(1)
+    bot = create_bot()
+    bot.run(token, log_handler=None)
 
 
 if __name__ == "__main__":
-    run_bot()
+    main()
