@@ -117,6 +117,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "timeoutThreshold": 3,
         "timeoutDurationMinutes": 10,
+        "timeoutRules": [
+            "CHARACTER_SPAM",
+            "MESSAGE_FLOOD",
+        ],
     },
     "tickets": {
         "enabled": True,
@@ -1068,6 +1072,15 @@ class WarningService:
         escalation_cfg = self.config.get("escalation", {})
         threshold = int(escalation_cfg.get("timeoutThreshold", 3))
         duration_minutes = int(escalation_cfg.get("timeoutDurationMinutes", 10))
+        raw_timeout_rules = escalation_cfg.get(
+            "timeoutRules", ["CHARACTER_SPAM", "MESSAGE_FLOOD"]
+        )
+        timeout_rules = (
+            {str(r).strip().upper() for r in raw_timeout_rules if str(r).strip()}
+            if raw_timeout_rules is not None
+            else None
+        )
+        current_rule_upper = str(rule or "").strip().upper()
 
         if immediate_timeout_minutes is not None and immediate_timeout_minutes > 0:
             if target_member is not None and hasattr(target_member, "timeout"):
@@ -1092,22 +1105,34 @@ class WarningService:
         elif (
             escalation_cfg.get("enabled", True)
             and threshold > 0
-            and total_warnings >= threshold
-            and total_warnings % threshold == 0
+            and (timeout_rules is None or current_rule_upper in timeout_rules)
             and target_member is not None
             and hasattr(target_member, "timeout")
         ):
-            try:
-                await target_member.timeout(
-                    timedelta(minutes=duration_minutes),
-                    reason=f"Reached {total_warnings} warnings: {clean_reason}",
+            if timeout_rules is None:
+                eligible_count = total_warnings
+            else:
+                all_user_warnings = self.warning_store.get_warnings(
+                    str(guild.id), str(target_user.id)
                 )
-                escalation_action = (
-                    f"User timed out for {duration_minutes} minute(s) "
-                    f"(reached {total_warnings} warnings)."
+                eligible_count = sum(
+                    1
+                    for w in all_user_warnings
+                    if str(w.get("rule", "")).strip().upper() in timeout_rules
                 )
-            except discord.DiscordException:
-                pass
+
+            if eligible_count >= threshold and eligible_count % threshold == 0:
+                try:
+                    await target_member.timeout(
+                        timedelta(minutes=duration_minutes),
+                        reason=f"Reached {eligible_count} spam/flood warnings: {clean_reason}",
+                    )
+                    escalation_action = (
+                        f"User timed out for {duration_minutes} minute(s) "
+                        f"(reached {eligible_count} spam/flood warnings)."
+                    )
+                except discord.DiscordException:
+                    pass
 
         payload = self.build_public_warning_message(
             warning=warning,
@@ -1265,6 +1290,8 @@ async def resolve_ticket_mentions(
     guild: Any,
     user_targets: list[str] | None,
     role_targets: list[str] | None = None,
+    *,
+    known_user_ids: Mapping[str, int | str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Resolve usernames/IDs and role names/IDs into Discord mention strings.
 
@@ -1289,6 +1316,13 @@ async def resolve_ticket_mentions(
             continue
 
         clean_name = cleaned.lstrip("@")
+        known_id = (known_user_ids or {}).get(clean_name.lower())
+        if known_id is not None:
+            mention = f"<@{known_id}>"
+            if mention not in mentions:
+                mentions.append(mention)
+            continue
+
         member = _match_member_by_username(getattr(guild, "members", ()), clean_name)
 
         if member is None and hasattr(guild, "query_members"):
@@ -1400,7 +1434,10 @@ class TicketCategoryView(discord.ui.View):
             pass
 
     async def handle_buy(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except TypeError:
+            await interaction.response.defer()
         await self._disable_prompt_buttons(interaction)
 
         channel = interaction.channel
@@ -1433,7 +1470,12 @@ class TicketCategoryView(discord.ui.View):
                     )
 
         buy_targets = list(tickets_cfg.get("buyPingUsers", ["furnaced_to_death", "zks8"]))
-        mentions, unresolved = await resolve_ticket_mentions(guild, buy_targets)
+        known_ids = getattr(self.bot, "_known_user_ids_by_name", None)
+        mentions, unresolved = await resolve_ticket_mentions(
+            guild,
+            buy_targets,
+            known_user_ids=known_ids,
+        )
         if unresolved:
             LOGGER.warning(
                 "Could not resolve Buy ping username(s) %s to user IDs; "
@@ -1454,18 +1496,30 @@ class TicketCategoryView(discord.ui.View):
             embed.set_footer(text=f"Channel renamed to #{renamed_to}")
 
         content = f"{ping_line} — New **Buy** ticket opened by {interaction.user.mention}!"
-        await interaction.followup.send(
-            content=content,
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(
-                users=True,
-                roles=True,
-                everyone=False,
-            ),
-        )
+        allowed = discord.AllowedMentions(users=True, roles=True, everyone=False)
+        if channel is not None and hasattr(channel, "send"):
+            await channel.send(
+                content=content,
+                embed=embed,
+                allowed_mentions=allowed,
+            )
+            if hasattr(interaction, "delete_original_response"):
+                try:
+                    await interaction.delete_original_response()
+                except discord.DiscordException:
+                    pass
+        else:
+            await interaction.followup.send(
+                content=content,
+                embed=embed,
+                allowed_mentions=allowed,
+            )
 
     async def handle_support(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except TypeError:
+            await interaction.response.defer()
         await self._disable_prompt_buttons(interaction)
 
         channel = interaction.channel
@@ -1504,7 +1558,13 @@ class TicketCategoryView(discord.ui.View):
 
         support_users = list(tickets_cfg.get("supportPingUsers", []))
         support_roles = list(tickets_cfg.get("supportPingRoles", []))
-        mentions, _ = await resolve_ticket_mentions(guild, support_users, support_roles)
+        known_ids = getattr(self.bot, "_known_user_ids_by_name", None)
+        mentions, _ = await resolve_ticket_mentions(
+            guild,
+            support_users,
+            support_roles,
+            known_user_ids=known_ids,
+        )
 
         embed = discord.Embed(
             title="🛠️ Support Ticket",
@@ -1522,15 +1582,24 @@ class TicketCategoryView(discord.ui.View):
             if mentions
             else f"Support ticket opened by {interaction.user.mention}."
         )
-        await interaction.followup.send(
-            content=content,
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(
-                users=True,
-                roles=True,
-                everyone=False,
-            ),
-        )
+        allowed = discord.AllowedMentions(users=True, roles=True, everyone=False)
+        if channel is not None and hasattr(channel, "send"):
+            await channel.send(
+                content=content,
+                embed=embed,
+                allowed_mentions=allowed,
+            )
+            if hasattr(interaction, "delete_original_response"):
+                try:
+                    await interaction.delete_original_response()
+                except discord.DiscordException:
+                    pass
+        else:
+            await interaction.followup.send(
+                content=content,
+                embed=embed,
+                allowed_mentions=allowed,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1565,6 +1634,21 @@ class ModerationBot(commands.Bot):
         self.warning_service = WarningService(self.warning_store, config)
         self.moderation_filter = ModerationFilter(config)
         self._prompted_ticket_channels: set[int] = set()
+        self._known_user_ids_by_name: dict[str, int] = {}
+
+    def remember_user(self, user: Any) -> None:
+        """Cache a user's username/global_name/display_name -> ID for zero-intent mentions."""
+        user_id = getattr(user, "id", None)
+        if user_id is None:
+            return
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return
+        for attr in ("name", "global_name", "display_name"):
+            val = getattr(user, attr, None)
+            if isinstance(val, str) and val.strip():
+                self._known_user_ids_by_name[val.strip().lower()] = uid
 
     async def setup_hook(self) -> None:
         self.add_view(TicketCategoryView(self))
@@ -1591,6 +1675,29 @@ class ModerationBot(commands.Bot):
             f"across {len(self.guilds)} guild(s).",
             flush=True,
         )
+
+        # Pre-populate username -> ID cache via REST fetch_user (works without Members Intent)
+        ids_to_fetch: set[int] = set()
+        for pid in self.config.get("protectedPings", {}).get("targetIds", []):
+            if str(pid).strip().isdigit():
+                ids_to_fetch.add(int(str(pid).strip()))
+        for g in self.guilds:
+            if getattr(g, "owner_id", None):
+                ids_to_fetch.add(int(g.owner_id))
+        for uid in ids_to_fetch:
+            try:
+                user_obj = self.get_user(uid) or await self.fetch_user(uid)
+                if user_obj is not None:
+                    self.remember_user(user_obj)
+                    LOGGER.info(
+                        "Cached username @%s -> user ID %s for ticket pings.",
+                        getattr(user_obj, "name", uid),
+                        uid,
+                    )
+            except discord.DiscordException:
+                pass
+        for cached_user in self.users:
+            self.remember_user(cached_user)
         for cat_id_str in sorted(
             get_configured_ticket_category_ids(self.config.get("tickets", {}))
         ):
@@ -1758,6 +1865,11 @@ class ModerationBot(commands.Bot):
         return False
 
     async def on_message(self, message: discord.Message) -> None:
+        if message.guild is not None:
+            self.remember_user(message.author)
+            for mentioned in getattr(message, "mentions", ()) or ():
+                self.remember_user(mentioned)
+
         if (
             message.guild is not None
             and message.author != self.user
@@ -2090,10 +2202,12 @@ def register_commands(bot: ModerationBot) -> None:
             ),
             inline=True,
         )
+        esc_rules = esc.get("timeoutRules", ["CHARACTER_SPAM", "MESSAGE_FLOOD"])
+        esc_rules_label = "/".join(str(r) for r in esc_rules) if esc_rules else "All"
         embed.add_field(
             name="Timeout Escalation",
             value=(
-                f"Every {esc.get('timeoutThreshold', 3)} warnings "
+                f"Every {esc.get('timeoutThreshold', 3)} {esc_rules_label} warnings "
                 f"({esc.get('timeoutDurationMinutes', 10)}m)"
                 if esc.get("enabled", True)
                 else "Disabled"
